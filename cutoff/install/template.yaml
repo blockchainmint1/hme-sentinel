@@ -1,0 +1,291 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  HME Sentinel cutoff. Tripwire rules start one function that can disable the listed
+  KMS keys, deactivate one IAM user's access keys and set one pause setting, and that
+  schedules deletion of the keys marked for destruction if no all-clear arrives in time.
+  It cannot enable a key, cancel a deletion, clear a pause, decrypt or sign.
+
+Parameters:
+  AppName:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,30}$'
+    Description: Short lowercase name of the application these keys serve.
+  KeyArns:
+    Type: CommaDelimitedList
+    Description: Full ARNs of every KMS key to disable on a tripwire. Key ARNs, not aliases.
+  DestroyKeyArns:
+    Type: String
+    Default: ''
+    Description: Comma-separated subset of KeyArns to schedule for deletion at the deadline. Empty means sever only.
+  AllowedKeyUserArns:
+    Type: CommaDelimitedList
+    Description: Exact principal ARNs that normally use the keys. Use of a listed key by anything else is a tripwire.
+  CallerUserName:
+    Type: String
+    Default: ''
+    Description: IAM user whose access keys are deactivated on a tripwire. Empty if the application does not use an IAM user.
+  PauseParameterName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(/[A-Za-z0-9_.\-/]+)?$'
+    Description: Optional SSM parameter set to "stop" on a tripwire. Must start with a slash.
+  AlarmNames:
+    Type: String
+    Default: ''
+    Description: Optional comma-separated CloudWatch alarm names that act as tripwires when they enter ALARM.
+  AlertTopicArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-z-]*:sns:.+$'
+    Description: SNS topic for alerts to people.
+  NotifyTopicArn:
+    Type: String
+    Default: ''
+    Description: Optional SNS topic the application subscribes to for sever and destroy notices.
+  WindowSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    Description: Seconds between sever and destroy when no all-clear is given.
+  DeletionDays:
+    Type: Number
+    Default: 7
+    MinValue: 7
+    MaxValue: 30
+    Description: KMS pending-deletion window. Seven days is the AWS minimum.
+  EraseDelaySeconds:
+    Type: Number
+    Default: 86400
+    MinValue: 0
+    Description: How long after destroy the application is told it may erase its sealed copies.
+  GuardDutyMinSeverity:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 10
+
+Conditions:
+  HasDestroy: !Not [!Equals [!Ref DestroyKeyArns, '']]
+  HasCallerUser: !Not [!Equals [!Ref CallerUserName, '']]
+  HasPause: !Not [!Equals [!Ref PauseParameterName, '']]
+  HasAlarms: !Not [!Equals [!Ref AlarmNames, '']]
+  HasNotify: !Not [!Equals [!Ref NotifyTopicArn, '']]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'hme-sentinel-${AppName}-cutoff'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' }
+      Policies:
+        - PolicyName: cutoff
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DisableListedKeys
+                Effect: Allow
+                Action: kms:DisableKey
+                Resource: !Ref KeyArns
+              - !If
+                - HasDestroy
+                - Sid: ScheduleDeletionOfDestroyKeys
+                  Effect: Allow
+                  Action: kms:ScheduleKeyDeletion
+                  Resource: !Split [',', !Ref DestroyKeyArns]
+                - !Ref 'AWS::NoValue'
+              - !If
+                - HasCallerUser
+                - Sid: DeactivateCallerAccessKeys
+                  Effect: Allow
+                  Action: [iam:ListAccessKeys, iam:UpdateAccessKey]
+                  Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${CallerUserName}'
+                - !Ref 'AWS::NoValue'
+              - Sid: ReadOwnSettings
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sentinel/${AppName}/*'
+              - Sid: WriteOwnStateOnly
+                Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sentinel/${AppName}/state'
+              - !If
+                - HasPause
+                - Sid: SetPause
+                  Effect: Allow
+                  Action: ssm:PutParameter
+                  Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PauseParameterName}'
+                - !Ref 'AWS::NoValue'
+              - Sid: Publish
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  - !Ref AlertTopicArn
+                  - !If [HasNotify, !Ref NotifyTopicArn, !Ref 'AWS::NoValue']
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${LogGroup.Arn}:*'
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/hme-sentinel-${AppName}-cutoff'
+      RetentionInDays: 400
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'hme-sentinel-${AppName}-cutoff'
+      Description: HME Sentinel cutoff. Started only by its tripwire rules and its one-minute tick.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt Role.Arn
+      Timeout: 60
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      LoggingConfig: { LogGroup: !Ref LogGroup }
+      Environment:
+        Variables:
+          SENTINEL_APP: !Ref AppName
+          SENTINEL_KEYS: !Join [',', !Ref KeyArns]
+          SENTINEL_DESTROY_KEYS: !Ref DestroyKeyArns
+          SENTINEL_CALLER_USER: !Ref CallerUserName
+          SENTINEL_PAUSE_PARAMETER: !Ref PauseParameterName
+          SENTINEL_WINDOW_SECONDS: !Ref WindowSeconds
+          SENTINEL_DELETION_DAYS: !Ref DeletionDays
+          SENTINEL_ERASE_DELAY_SECONDS: !Ref EraseDelaySeconds
+          SENTINEL_SELF_ROLE_NAME: !Sub 'hme-sentinel-${AppName}-cutoff'
+          SENTINEL_ALERT_TOPIC_ARN: !Ref AlertTopicArn
+          SENTINEL_NOTIFY_TOPIC_ARN: !Ref NotifyTopicArn
+      Code:
+        # Placeholder. install.sh replaces it with the reviewed bundle and checks its hash.
+        ZipFile: |
+          exports.handler = async () => { throw new Error('HME Sentinel cutoff code is not installed'); };
+
+  TickRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Checks once a minute whether a sever has reached its deadline.
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, Input: '{"sentinel":"tick"}' }
+
+  ForeignKeyUseRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: A listed key was used by a principal that is not on the allowed list.
+      # Decrypt and Sign are read-only management events, which rules receive only in this state.
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [kms.amazonaws.com]
+          eventName: [Decrypt, Encrypt, GenerateDataKey, GenerateDataKeyWithoutPlaintext, GenerateDataKeyPair, GenerateDataKeyPairWithoutPlaintext, ReEncrypt, Sign, GenerateMac, DeriveSharedSecret]
+          resources: { ARN: !Ref KeyArns }
+          userIdentity: { arn: [{ anything-but: !Ref AllowedKeyUserArns }] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  KeyRuleChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The policy, grants, state or material of a listed key was changed.
+      EventPattern:
+        source: [aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [kms.amazonaws.com]
+          eventName: [PutKeyPolicy, CreateGrant, RetireGrant, RevokeGrant, EnableKey, DisableKey, ScheduleKeyDeletion, CancelKeyDeletion, ImportKeyMaterial, DeleteImportedKeyMaterial, ReplicateKey, UpdatePrimaryRegion, EnableKeyRotation, DisableKeyRotation, RotateKeyOnDemand, UpdateKeyDescription]
+          resources: { ARN: !Ref KeyArns }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  CallerChangeRule:
+    Type: AWS::Events::Rule
+    Condition: HasCallerUser
+    Properties:
+      Description: The application's IAM user, its access keys or its permissions were changed. IAM events arrive in us-east-1 only.
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          eventName: [CreateAccessKey, UpdateAccessKey, DeleteAccessKey, PutUserPolicy, DeleteUserPolicy, AttachUserPolicy, DetachUserPolicy, AddUserToGroup, RemoveUserFromGroup, CreateLoginProfile, UpdateLoginProfile, PutUserPermissionsBoundary, DeleteUserPermissionsBoundary, UploadSSHPublicKey, CreateServiceSpecificCredential]
+          requestParameters: { userName: [!Ref CallerUserName] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  GuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: GuardDuty reported a finding at or above the chosen severity.
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{ numeric: ['>=', !Ref GuardDutyMinSeverity] }]
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Condition: HasAlarms
+    Properties:
+      Description: One of the chosen CloudWatch alarms entered ALARM.
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        detail:
+          alarmName: !Split [',', !Ref AlarmNames]
+          state: { value: [ALARM] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  TickPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt TickRule.Arn }
+  ForeignKeyUsePermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt ForeignKeyUseRule.Arn }
+  KeyRuleChangePermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt KeyRuleChangeRule.Arn }
+  CallerChangePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasCallerUser
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt CallerChangeRule.Arn }
+  GuardDutyPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt GuardDutyRule.Arn }
+  AlarmPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasAlarms
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt AlarmRule.Arn }
+
+  FunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The cutoff function failed. A tripwire or a tick did not complete.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref Function }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopicArn]
+
+Outputs:
+  FunctionName: { Value: !Ref Function }
+  RoleArn: { Value: !GetAtt Role.Arn }

@@ -15,6 +15,7 @@ None of them changes anything.
 import argparse, json, os, re, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
+FRESH_MINUTES = 2
 POLL_SECONDS = float(os.environ.get("DRILL_POLL_SECONDS", "10"))
 
 
@@ -202,9 +203,13 @@ def cmd_metrics(a):
         stop("the last three minutes are not consecutive healthy ticks")
     if any(t >= end or t < start for t in ticks):
         stop("a sample lies outside the window asked for")
-    if end - recent[-1] > timedelta(minutes=2):
-        stop(f"the newest sample is from {recent[-1]:%H:%M}Z; it must be one of the last two finished minutes before {end:%H:%M}Z")
-    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive, newest {recent[-1]:%H:%M}Z")
+    # CloudWatch can take a minute or two to show a sample. The allowance for that is fixed here:
+    # the newest sample must be from one of the last FRESH_MINUTES finished minutes.
+    age = int((end - recent[-1]).total_seconds() // 60)
+    print(f"latest sample {recent[-1]:%H:%M}Z; window ended {end:%H:%M}Z; allowance {FRESH_MINUTES} minutes")
+    if age > FRESH_MINUTES:
+        stop(f"NOT FRESH: the latest sample is {age} minutes before the window's end. The earlier minutes look healthy, but the recent ones are silent or still pending. This is not a healthy result; wait two minutes and run the check again")
+    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive and fresh")
 
     found = aws("cloudformation", "describe-stack-resources", "--stack-name", a.stack_id)["StackResources"]
     function, queue = f"hme-sentinel-{a.app}-cutoff", f"hme-sentinel-{a.app}-cutoff-undelivered"

@@ -92,7 +92,8 @@ test('shadow deployment is complete, bounded, append-only and idempotent', () =>
   assert.equal(mock.tables['tsd-signer-ledger'].pitr, true);
   assert.equal(mock.tables['tsd-signer-ledger'].resourcePolicy.Statement.find(item => item.Sid === 'NoOtherReaderOfBroadcastableTransactions').Effect, 'Deny');
   assert.deepEqual(mock.functions['tsd-signer-runtime'].urls, []);
-  assert.equal(Object.keys(mock.alarms).length, 2);
+  assert.deepEqual(Object.keys(mock.alarms).sort(), ['tsd-signer-function-errors', 'tsd-signer-pull-failed-five-minutes', 'tsd-signer-results-undelivered-three-minutes']);
+  assert.match(mock.metricFilters['tsd-signer-undelivered-result'].filterPattern, /result-delivery-failed.*result-refused-by-bridge/);
   assert.equal(mock.metricFilters['tsd-signer-failed-pull'].filterPattern.includes('pull-failed'), true);
   for (const kind of ALERT_KINDS) assert.ok(mock.rules[`tsd-signer-${kind}-change-alert`]);
   // Re-running creates no second key, function or table.

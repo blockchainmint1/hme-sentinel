@@ -14,7 +14,7 @@ import { SsmPause } from './aws/ssm-pause.ts';
 import { BridgeClient, KmsIdentitySigner } from './bridge-client.ts';
 import { nodeHttps } from './https-node.ts';
 import { runLoop } from './poller.ts';
-import type { PollDeps } from './poller.ts';
+import type { PollDeps, RunSummary } from './poller.ts';
 
 let runtime: Promise<PollDeps> | null = null;
 
@@ -46,14 +46,27 @@ async function start(): Promise<PollDeps> {
   };
 }
 
-export async function handler(event: unknown): Promise<{ passes: number; pulled: number; failedPulls: number }> {
+/** The function's timeout, in the operator tool, is 55 seconds. Runs are planned to end by 50. */
+const RUN_MS = 50_000;
+/** Kept back at the end of a run to finish the item in hand and report. No pass or item starts inside it. */
+const RESERVE_MS = 10_000;
+const INTERVAL_MS = 10_000;
+
+export async function handler(event: unknown, context?: { getRemainingTimeInMillis?: () => number }): Promise<RunSummary> {
+  // The run's deadline is fixed first, so that slow start-up is counted against it, not added to it.
+  const invoked = Date.now();
+  const remaining = context?.getRemainingTimeInMillis?.();
+  // Lambda says how long is left; five seconds of that are never planned for. Without it, plan from now.
+  const deadline = typeof remaining === 'number' && Number.isFinite(remaining) ? Math.min(invoked + RUN_MS, invoked + remaining - 5_000) : invoked + RUN_MS;
   // Only the schedule rule starts a run; anything else, including an HTTP-shaped event, is refused.
   const e = event as { source?: unknown; 'detail-type'?: unknown } | null;
   if (typeof e !== 'object' || e === null || e.source !== 'aws.events' || e['detail-type'] !== 'Scheduled Event') throw new Error('Not a schedule event');
   runtime ??= start();
   let deps: PollDeps;
   try { deps = await runtime; } catch (error) { runtime = null; throw error; }
-  const summary = await runLoop(deps, { budgetMs: 50_000, intervalMs: 10_000 });
-  console.log(JSON.stringify({ signerRun: true, application: deps.engine.config.applicationId, ...summary }));
+  const startupMs = Date.now() - invoked;
+  const summary = await runLoop(deps, { deadline, reserveMs: RESERVE_MS, intervalMs: INTERVAL_MS });
+  // Written before returning, inside the time the reserve keeps back.
+  console.log(JSON.stringify({ signerRun: true, application: deps.engine.config.applicationId, ...summary, startupMs, runMs: Date.now() - invoked }));
   return summary;
 }

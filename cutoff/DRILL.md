@@ -175,7 +175,7 @@ Wait six minutes after the install, then:
 python3 drill/drill.py metrics "$APP" "$STACK_ID" "$TOPIC"
 ```
 
-Expected: a line per minute showing `TickCompleted=1.0` and `UnfinishedWork=0.0` side by side; `metrics: ... the last three consecutive, newest HH:MM`; then the four alarms, each named by its place in the stack, each `OK`, enabled, watching its own metric on this run's own resource, and notifying only this drill's topic, with their state history.
+Expected: a line per minute showing `TickCompleted=1.0` and `UnfinishedWork=0.0` side by side; `latest sample HH:MMZ; window ended HH:MMZ; allowance 2 minutes`, then `metrics: ... the last three consecutive and fresh`; then the four alarms, each named by its place in the stack, each `OK`, enabled, watching its own metric on this run's own resource, and notifying only this drill's topic, with their state history.
 
 The check requires complete data, both metrics in the same minutes, three consecutive healthy minutes, and the newest of them within the last two finished minutes. Do not rely on its last line alone:
 
@@ -191,7 +191,7 @@ The check requires complete data, both metrics in the same minutes, three consec
 
 The missed-tick alarm may show one alarm and one recovery from the minutes before the code was installed, or it may not. Either is fine. Do not force an alarm.
 
-`STOP` here means the outside watch is not proven: a missing, partial or stale series, a gap, or an alarm that is not `OK` or not watching what it should. Do not go on to any sever.
+`NOT FRESH` means the recent minutes are silent or not yet shown: it is not a healthy result. Wait two minutes and run the check once more; if it is still not fresh, stop. Any other `STOP` here means the outside watch is not proven: a missing, partial or stale series, a gap, or an alarm that is not `OK` or not watching what it should. Do not go on to any sever.
 
 ## Test 1: a tripwire is detected and, disarmed, only alerts
 

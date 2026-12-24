@@ -11,6 +11,8 @@ import { BridgeClient, KmsIdentitySigner, PullError, canonicalRequest, RESULTS_P
 import type { HttpsRequest, HttpsResponse } from '../src/bridge-client.ts';
 import { nodeHttps } from '../src/https-node.ts';
 import { pollOnce, runLoop } from '../src/poller.ts';
+
+const EMPTY = { pulled: 0, acknowledged: 0, redelivered: 0, refusedPosts: 0, failedPosts: 0, undecided: 0, notReached: 0, failed: false };
 import { world, payoutTx, payoutFacts, fund, IDENTITY_ARN } from './harness.ts';
 import type { World } from './harness.ts';
 
@@ -78,7 +80,7 @@ test('redirect: refused, never followed, and counted as a failed pull', async ()
     b.state.workStatus = status;
     await assert.rejects(b.client.fetchWork(), /redirect-refused/);
   }
-  assert.deepEqual(await pollOnce(b.poll), { pulled: 0, delivered: 0, failed: true });
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, failed: true });
   assert.equal(b.requests.length, 5, 'one request per attempt, none to a new location');
   assert.ok(b.requests.every(r => r.host === w.config.bridge.host));
   assert.deepEqual(w.alerts, ['pull-failed']);
@@ -105,7 +107,7 @@ test('one pass: pull, decide, deliver the signature with its lease and ledger re
   const w = world(), b = bridge(w); fund(w);
   const item = w.item('usdc-payout', 'order-1', payoutTx(), payoutFacts());
   b.state.work = { v: 1, items: [leased(item)] };
-  assert.deepEqual(await pollOnce(b.poll), { pulled: 1, delivered: 1, failed: false });
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, acknowledged: 1 });
   const result = b.results[0]!;
   assert.deepEqual(Object.keys(result).sort(), ['decision', 'leaseToken', 'ledgerRef', 'reason', 'signedTx', 'txId', 'v', 'workId']);
   assert.deepEqual([result['workId'], result['leaseToken'], result['decision'], result['ledgerRef']], [item['workId'], LEASE, 'signed', 'tsd/usdc-payout/order-1/1']);
@@ -113,7 +115,7 @@ test('one pass: pull, decide, deliver the signature with its lease and ledger re
 
   // The answer is lost: the bridge offers the item again and gets the same bytes, with no new signature.
   b.state.fail = false;
-  assert.deepEqual(await pollOnce(b.poll), { pulled: 1, delivered: 1, failed: false });
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, acknowledged: 1, redelivered: 1 }, 'a repeat is acknowledged and marked as a repeat');
   assert.deepEqual([b.results[1]!['reason'], b.results[1]!['signedTx']], ['redelivered', result['signedTx']]);
   assert.equal(w.kms.calls.length, 1);
 });
@@ -127,13 +129,13 @@ test('expired item, lost delivery, a result the bridge refuses, and a malformed 
 
   b.state.work = { v: 1, items: [leased(w.item('usdc-payout', 'order-2', payoutTx(), payoutFacts()))] };
   b.state.resultStatus = 500;
-  assert.deepEqual(await pollOnce(b.poll), { pulled: 1, delivered: 0, failed: false });
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, failedPosts: 1 });
   b.state.resultStatus = 409;
   b.state.work = { v: 1, items: [leased(w.item('usdc-payout', 'order-2', payoutTx(), payoutFacts()))] };
-  assert.equal((await pollOnce(b.poll)).delivered, 0);
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, refusedPosts: 1 }, 'a refused post is not a failed one');
   b.state.work = { v: 1, items: [{ workId: 'not-a-uuid', leaseToken: LEASE }, 'text', { ...w.item('usdc-payout', 'order-3', payoutTx(), payoutFacts()), leaseToken: 'x' }] };
   const rows = w.ledger.rows.length, posts = b.results.length;
-  await pollOnce(b.poll);
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 3, undecided: 3 });
   assert.equal(b.results.length, posts, 'nothing is answered without a work id and a lease');
   assert.equal(w.ledger.rows.length, rows + 3, 'each is still recorded as a refusal');
   assert.deepEqual(w.alerts.filter(a => a !== 'pull-failed').sort(), ['malformed-work-item', 'malformed-work-item', 'malformed-work-item', 'result-delivery-failed', 'result-refused-by-bridge']);
@@ -143,19 +145,87 @@ test('if the ledger cannot be written, no decision is sent', async () => {
   const w = world(), b = bridge(w); fund(w);
   w.ledger.failWrites = true;
   b.state.work = { v: 1, items: [leased(w.item('usdc-payout', 'order-1', payoutTx(), payoutFacts()))] };
-  assert.deepEqual(await pollOnce(b.poll), { pulled: 1, delivered: 0, failed: false });
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, undecided: 1 });
   assert.equal(b.results.length, 0);
   assert.equal(w.kms.calls.length, 0);
   assert.deepEqual(w.alerts, ['decision-failed']);
 });
 
-test('the loop passes every ten seconds inside its budget and keeps nothing between passes', async () => {
+const RUN = { deadline: 50_000, reserveMs: 10_000, intervalMs: 10_000 };
+const SUMMARY = { passes: 0, pulled: 0, acknowledged: 0, redelivered: 0, refusedPosts: 0, failedPosts: 0, undecided: 0, notReached: 0, failedPulls: 0 };
+
+/** A loop on a made-up clock where pass n takes `work[n]` milliseconds (0 once the list runs out). */
+async function timedLoop(work: number[], startAt = 0, options = RUN) {
   const w = world(), b = bridge(w);
-  let t = 0;
-  const summary = await runLoop({ ...b.poll, sleep: async ms => { t += ms; } }, { budgetMs: 50_000, intervalMs: 10_000 }, () => t);
-  assert.deepEqual(summary, { passes: 5, pulled: 0, failedPulls: 0 });
-  assert.equal(b.requests.length, 5);
-  assert.equal(t, 40_000);
+  let t = startAt; const starts: number[] = [];
+  const fetchWork = b.poll.client.fetchWork.bind(b.poll.client);
+  b.poll.client.fetchWork = async () => { starts.push(t); t += work[starts.length - 1] ?? 0; return fetchWork(); };
+  const summary = await runLoop({ ...b.poll, sleep: async ms => { t += ms; } }, options, () => t);
+  return { summary, starts, end: t, alerts: w.alerts };
+}
+
+test('negligible work: five passes, ten seconds apart, the last at forty seconds', async () => {
+  const r = await timedLoop([]);
+  assert.deepEqual(r.starts, [0, 10_000, 20_000, 30_000, 40_000]);
+  assert.deepEqual(r.summary, { ...SUMMARY, passes: 5, stoppedBy: 'schedule' });
+  assert.equal(r.end, 40_000);
+});
+
+test('a first pass that ends at 42 seconds is the last: no pull inside the ten-second reserve', async () => {
+  const r = await timedLoop([42_000]);
+  assert.deepEqual(r.starts, [0]);
+  assert.deepEqual([r.summary.passes, r.summary.stoppedBy, r.end], [1, 'time', 42_000]);
+});
+
+test('a slow pass is followed at once by the next only while the reserve is intact', async () => {
+  const r = await timedLoop([25_000, 14_000]);
+  assert.deepEqual(r.starts, [0, 25_000, 39_000 + 0], 'second starts when the first ends; third right after, at 39 s');
+  assert.deepEqual([r.summary.passes, r.end], [3, 39_000]);
+  const late = await timedLoop([25_000, 15_001]);
+  assert.deepEqual(late.starts, [0, 25_000], 'ending at 40.001 s leaves less than the reserve');
+  assert.equal(late.summary.stoppedBy, 'time');
+});
+
+test('passes that each take as long as the interval never drift past the reserve', async () => {
+  const r = await timedLoop([10_000, 10_000, 10_000, 10_000, 10_000, 10_000]);
+  assert.deepEqual(r.starts, [0, 10_000, 20_000, 30_000, 40_000]);
+  assert.equal(r.end, 50_000);
+});
+
+test('slow start-up is counted: the run begins late and makes fewer passes, or none', async () => {
+  const late = await timedLoop([], 28_000);
+  assert.deepEqual(late.starts, [28_000, 38_000]);
+  const none = await timedLoop([], 40_001);
+  assert.deepEqual([none.starts, none.summary.passes, none.summary.stoppedBy], [[], 0, 'time']);
+  assert.deepEqual(none.alerts, ['no-time-for-a-pass']);
+});
+
+test('items not started before the reserve are left for the next run and counted', async () => {
+  const w = world(), b = bridge(w); fund(w);
+  b.state.work = { v: 1, items: [leased(w.item('usdc-payout', 'order-1', payoutTx(), payoutFacts())), leased(w.item('usdc-payout', 'order-2', payoutTx(), payoutFacts())), leased(w.item('usdc-payout', 'order-3', payoutTx(), payoutFacts()))] };
+  let asked = 0;
+  const result = await pollOnce(b.poll, () => ++asked > 1);
+  assert.deepEqual(result, { ...EMPTY, pulled: 3, acknowledged: 1, notReached: 2 });
+  assert.equal(b.results.length, 1);
+  assert.deepEqual(w.alerts, ['items-not-reached']);
+});
+
+test('the summary tells apart runs with the same pull count: delivered, refused, failed, retried', async () => {
+  const run = async (status: number, again = false) => {
+    const w = world(), b = bridge(w); fund(w);
+    const item = () => leased(w.item('usdc-payout', 'order-1', payoutTx(), payoutFacts()));
+    b.state.work = { v: 1, items: [item()] };
+    if (again) { b.state.resultStatus = 500; await pollOnce(b.poll); b.state.work = { v: 1, items: [item()] }; }
+    b.state.resultStatus = status;
+    let t = 0;
+    const { passes: _p, stoppedBy: _s, ...counts } = await runLoop({ ...b.poll, sleep: async ms => { t += ms; } }, { deadline: 10_000, reserveMs: 10_000, intervalMs: 10_000 }, () => t);
+    return counts;
+  };
+  const base = { pulled: 1, acknowledged: 0, redelivered: 0, refusedPosts: 0, failedPosts: 0, undecided: 0, notReached: 0, failedPulls: 0 };
+  assert.deepEqual(await run(200), { ...base, acknowledged: 1 });
+  assert.deepEqual(await run(409), { ...base, refusedPosts: 1 });
+  assert.deepEqual(await run(500), { ...base, failedPosts: 1 });
+  assert.deepEqual(await run(200, true), { ...base, acknowledged: 1, redelivered: 1 }, 'a successful retry after a failed delivery is visible as a repeat');
 });
 
 test('shadow mode pulls and reports with the identity key and never touches an operating key', async () => {

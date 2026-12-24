@@ -6,7 +6,7 @@ One code base, deployed once per application and per AWS account. This cut is co
 
 ## How it is reached: it is not
 
-The runtime has no inbound endpoint. A schedule starts it once a minute; for about fifty seconds it asks the bridge every ten seconds for work, over TLS, at one host fixed by the reviewed policy file. Each request is signed with the deployment's identity key (P-256, in KMS). The bridge holds only that key's public half. The bridge never calls the runtime and holds no AWS credential. The wire format is in `PROTOCOL.md`.
+The runtime has no inbound endpoint. A schedule starts it once a minute. Each run must be over within fifty seconds of being invoked, start-up included, and keeps the last ten seconds back to finish the item in hand and report: no pull and no item starts in that reserve. Inside the remaining time it asks the bridge every ten seconds for work, measured on the clock, so a slow pass means fewer passes and never a late one. Each run logs one summary: passes, items pulled, results the bridge acknowledged (and how many of those repeated an earlier decision), posts the bridge refused, posts that failed, items with no decision, items not reached, and failed pulls. It asks over TLS, at one host fixed by the reviewed policy file. Each request is signed with the deployment's identity key (P-256, in KMS). The bridge holds only that key's public half. The bridge never calls the runtime and holds no AWS credential. The wire format is in `PROTOCOL.md`.
 
 ## What happens to a work item
 

@@ -7,7 +7,7 @@ A signing service for applications that hold keys on behalf of their users, buil
 ## The idea
 
 - **The application proposes, Sentinel disposes.** Keys live in AWS KMS in an account the application has no credentials for. Sentinel pulls proposed transactions, decodes them itself, checks them against its own evidence and its limits, records the decision, and only then asks KMS for a signature.
-- **A tripwire cuts the connection.** If the keys are used by anything unexpected, or the rules around them change, Sentinel disables the keys within seconds. For keys whose owners hold their own copy, it goes further: with no all-clear inside a set window, the service's copies are put beyond use for good.
+- **A tripwire cuts the connection.** If the keys are used by anything unexpected, or the rules around them change, Sentinel disables the keys. The target is within seconds of the event reaching it; that is a design target, not a measurement. No end-to-end time has been measured yet, and how long AWS takes to deliver the triggering event is outside Sentinel's control. For keys whose owners hold their own copy, it goes further: with no all-clear inside a set window, the service's copies are put beyond use for good.
 
 ## What is here
 

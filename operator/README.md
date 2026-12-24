@@ -8,9 +8,11 @@ The install blocks for the signer in `../signer`. The administrator runs them in
 |---|---|
 | 0 | Reads the operating keys' public halves from the key manifest. Changes nothing |
 | 1 | Identity key, runtime role, ledger table, pause settings, RPC secret (empty) |
-| 2 | The function in shadow mode: it can sign pull requests but not transactions. Schedule off |
-| 3 | Alert rules and alarms, then the schedule on, only once the alert email is confirmed |
+| 2 | The function in shadow mode: it can sign pull requests but not transactions. The alert topic, the alert rules and the three alarms are created here. Schedule off |
+| 3 | Checks the alert email is confirmed and the RPC secret is set, then turns the schedule on. It creates no alarm |
 | 4 | Live mode. Production only. Needs a clearance file with the expected text and a typed confirmation. The file's hash is recorded in the read-back after the change; it is **not** compared with an approved value beforehand. Binding the clearance to the package, account and environment before any change is still to do |
+
+**Before block 3**, read `readback-2.json` from block 2. It should show: `alertRules`, one rule per kind of change watched; `alertEmail`, the topic the alarms notify and whether its email is confirmed; `failedPullAlarm` (five one-minute periods, missing data counts as failing); `undeliveredResultAlarm` (three one-minute periods in which the bridge did not accept a decision); `functionErrorAlarm`; and `schedule` with state `DISABLED`. A failure setting up any alarm stops block 2, not block 3.
 
 `./staging.sh <block> <workdir> <key-manifest-dir-or-dash>` and `./production.sh …` refuse to run outside CloudShell.
 

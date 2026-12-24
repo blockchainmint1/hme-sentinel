@@ -14,6 +14,10 @@ zip="$(mktemp -d)/cutoff.zip"
 echo "== caller"
 aws sts get-caller-identity --output json
 
+echo "== armed check"
+armed_now="$(aws ssm get-parameter --name "/sentinel/${app}/armed" --query Parameter.Value --output text 2>/dev/null || echo missing)"
+if [ "$armed_now" = "armed" ]; then echo "STOP: /sentinel/${app}/armed is 'armed'. Changing the cutoff is itself a tripwire. Disarm first."; exit 1; fi
+
 echo "== build"
 python3 "$here/build.py" "$zip" | tee "$zip.txt"
 built="$(awk '$1=="lambda-code-sha256"{print $2}' "$zip.txt")"
@@ -21,8 +25,11 @@ pinned="$(tr -d '[:space:]' < "$here/CODE-SHA256")"
 if [ "$built" != "$pinned" ]; then echo "STOP: built code $built is not the pinned release $pinned"; exit 1; fi
 
 echo "== stack $stack"
+# Passed as Key=Value pairs, which every AWS CLI version accepts; values may hold commas and spaces.
+mapfile -d '' overrides < <(python3 -c 'import json,sys
+for p in json.load(open(sys.argv[1])): sys.stdout.write(p["ParameterKey"] + "=" + p["ParameterValue"] + "\0")' "$params")
 aws cloudformation deploy --stack-name "$stack" --template-file "$here/template.yaml" \
-  --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "file://$params" --no-fail-on-empty-changeset
+  --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "${overrides[@]}" --no-fail-on-empty-changeset
 
 echo "== code"
 aws lambda update-function-code --function-name "$stack" --zip-file "fileb://$zip" --output json --query '{CodeSha256:CodeSha256}'

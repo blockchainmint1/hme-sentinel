@@ -166,13 +166,51 @@ test('a failed deletion keeps the cutoff severed and is retried on the next tick
   assert.equal((await tick(w.ports, config, at(960))).action, 'destroying');
 });
 
-test('after stand-down or destroy, new tripwires change nothing', async () => {
+test('after a stand-down or a destroy, a new tripwire cuts again with a new id and deadline', async () => {
+  for (const clear of [true, false]) {
+    const w = world();
+    const first = await sever(w.ports, config, auto, T0);
+    if (clear) w.allClear = first.id;
+    await tick(w.ports, config, at(900));
+    assert.equal(w.state.status, clear ? STATUS.stoodDown : STATUS.destroying);
+    const again = await sever(w.ports, config, auto, at(5000));
+    assert.equal(again.action, 'severed');
+    assert.notEqual(again.id, first.id);
+    assert.equal(w.state.previous, first.id);
+    assert.equal(w.disabled.length, 4);
+    // the old all-clear does not cover the new cutoff
+    assert.equal((await tick(w.ports, config, at(5000 + 900))).action, 'destroying');
+  }
+});
+
+test('unreadable state does not stop a cut', async () => {
+  const w = world({ readState: async () => { throw new Error('bad json'); } });
+  const r = await sever(w.ports, config, auto, T0);
+  assert.equal(r.action, 'severed');
+  assert.deepEqual(w.disabled, [KEY_A, KEY_B]);
+  assert.match(r.errors[0], /read state: bad json/);
+  assert.equal(w.state.status, STATUS.severed);
+});
+
+test('changes to the cutoff\'s own settings are reported and never cut', async () => {
+  const put = (name, arn = 'arn:aws:sts::111122223333:assumed-role/Admin/me') => ({ source: 'aws.ssm', 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource: 'ssm.amazonaws.com', eventName: 'PutParameter', requestParameters: { name }, userIdentity: { arn } } });
+  assert.equal(classify(put('/sentinel/demo/armed'), config).kind, 'report');
+  assert.equal(classify(put('/sentinel/demo/all-clear'), config).kind, 'report');
+  assert.equal(classify(put('/sentinel/other/armed'), config).kind, 'ignore');
+  assert.equal(classify(put('/unrelated'), config).kind, 'ignore');
+  assert.equal(classify(put('/sentinel/demo/state', 'arn:aws:sts::111122223333:assumed-role/hme-sentinel-demo-cutoff/x'), config).kind, 'ignore');
   const w = world();
-  await sever(w.ports, config, auto, T0);
-  await tick(w.ports, config, at(900));
-  const r = await sever(w.ports, config, auto, at(2000));
-  assert.equal(r.action, 'none');
-  assert.equal(w.state.status, STATUS.destroying);
+  const r = await handle(put('/sentinel/demo/armed'), w.ports, config, T0);
+  assert.equal(r.action, 'reported');
+  assert.deepEqual(w.disabled, []);
+  assert.match(w.alerts[0].subject, /setting changed/);
+});
+
+test('tampering with the cutoff itself is a tripwire', () => {
+  const call = (eventSource, eventName) => ({ source: 'aws.lambda', 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource, eventName, userIdentity: { arn: 'arn:aws:iam::111122223333:user/x' } } });
+  assert.equal(classify(call('lambda.amazonaws.com', 'UpdateFunctionCode20150331v2'), config).kind, 'sever');
+  assert.equal(classify(call('events.amazonaws.com', 'DisableRule'), config).kind, 'sever');
+  assert.equal(classify(call('iam.amazonaws.com', 'PutRolePolicy'), config).kind, 'sever');
 });
 
 test('classify: tick, manual, tripwires, own actions and unknown shapes', () => {

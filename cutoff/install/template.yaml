@@ -226,6 +226,67 @@ Resources:
       Targets:
         - { Id: cutoff, Arn: !GetAtt Function.Arn }
 
+  SettingChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The armed or all-clear setting was written or deleted. Reported, never a cut.
+      EventPattern:
+        source: [aws.ssm]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ssm.amazonaws.com]
+          eventName: [PutParameter, DeleteParameter, DeleteParameters]
+          requestParameters: { name: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  FunctionTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The cutoff function's code, configuration, permissions or concurrency was changed.
+      EventPattern:
+        source: [aws.lambda]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [lambda.amazonaws.com]
+          eventName: [{ prefix: UpdateFunction }, { prefix: DeleteFunction }, { prefix: AddPermission }, { prefix: RemovePermission }, { prefix: PutFunctionConcurrency }, { prefix: CreateFunctionUrlConfig }]
+          requestParameters:
+            functionName:
+              - !Sub 'hme-sentinel-${AppName}-cutoff'
+              - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:hme-sentinel-${AppName}-cutoff'
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  RuleTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: One of the cutoff's own rules was disabled, deleted or re-pointed.
+      EventPattern:
+        source: [aws.events]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [events.amazonaws.com]
+          eventName: [DisableRule, DeleteRule, PutRule, RemoveTargets, PutTargets]
+          $or:
+            - requestParameters: { name: [{ prefix: !Sub '${AWS::StackName}-' }] }
+            - requestParameters: { rule: [{ prefix: !Sub '${AWS::StackName}-' }] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
+  RoleTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The cutoff's own role or its permissions were changed. IAM events arrive in us-east-1 only.
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          eventName: [PutRolePolicy, DeleteRolePolicy, AttachRolePolicy, DetachRolePolicy, UpdateAssumeRolePolicy, DeleteRole, PutRolePermissionsBoundary]
+          requestParameters: { roleName: [!Sub 'hme-sentinel-${AppName}-cutoff'] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+
   GuardDutyRule:
     Type: AWS::Events::Rule
     Condition: HasGuardDuty
@@ -266,6 +327,18 @@ Resources:
     Type: AWS::Lambda::Permission
     Condition: HasCallerUser
     Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt CallerChangeRule.Arn }
+  SettingChangePermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt SettingChangeRule.Arn }
+  FunctionTamperPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt FunctionTamperRule.Arn }
+  RuleTamperPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt RuleTamperRule.Arn }
+  RoleTamperPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt RoleTamperRule.Arn }
   GuardDutyPermission:
     Type: AWS::Lambda::Permission
     Condition: HasGuardDuty

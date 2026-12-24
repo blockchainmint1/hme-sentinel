@@ -10,6 +10,8 @@ One function, started only by tripwire rules and a one-minute tick, in the accou
 
 **Tier two, destroy.** Each minute it checks the deadline. If the all-clear setting holds the exact cutoff id, it stands down and leaves the keys disabled. Otherwise, at the deadline, it schedules deletion of the keys marked for destruction and publishes a notice for the application.
 
+A second tripwire inside the window changes nothing. After a stand-down or a destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded.
+
 It has no permission to enable a key, cancel a deletion, clear a pause, write the all-clear or the armed setting, decrypt, or sign.
 
 ## Tripwires
@@ -19,11 +21,12 @@ It has no permission to enable a key, cancel a deletion, clear a pause, write th
 | Foreign key use | A listed key is used by a principal not on the allowed list |
 | Key rule change | A listed key's policy, grants, state, rotation or material is changed by anyone but the cutoff |
 | Caller change | The application's IAM user, its access keys or its permissions are changed (us-east-1 only: IAM events are delivered there) |
+| Tamper | The cutoff's own function, rules or role are changed by anyone |
 | GuardDuty | A finding at or above the chosen severity (set to 0 to turn off where the account also runs unrelated workloads) |
 | Alarm | A named CloudWatch alarm enters ALARM |
 | Manual | An administrator invokes the function with `{"sentinel":"sever","reason":"..."}` |
 
-Events of any other shape are ignored. Automatic tripwires cut only while the armed setting is exactly `armed`; otherwise they alert and do nothing. A manual sever always cuts.
+Writes to the `armed` and `all-clear` settings are reported by alert and never cut. Events of any other shape are ignored. Automatic tripwires cut only while the armed setting is exactly `armed`; otherwise they alert and do nothing. A manual sever always cuts.
 
 ## Settings
 
@@ -71,5 +74,6 @@ The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate
 
 - A scheduled deletion can be cancelled by an administrator until the window ends. Seven days is the AWS minimum.
 - Anything that can trip a wire can cause an outage. Wires key on AWS-side facts only.
+- Updating or reinstalling the cutoff trips its own tamper wires. The install script refuses to run while armed; expect a few DISARMED alerts during an install.
 - Between stack creation and code upload the function is a placeholder that fails; the script closes that gap in seconds, and nothing is armed during it.
 - The foreign-key-use rule depends on EventBridge delivering read-only KMS management events. This is to be proven in the first drill.

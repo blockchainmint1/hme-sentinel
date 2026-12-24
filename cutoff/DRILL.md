@@ -2,7 +2,7 @@
 
 Prove the cutoff end to end on a throwaway key, in a test account, before it goes near a real one. About 30 minutes. Costs well under a dollar.
 
-**Status:** these steps are written from the code and have not yet been run. Expect to correct them on the first pass, and record what happened.
+**Status:** these steps have not yet been run against AWS. Every command has been checked for syntax against the AWS CLI offline, except `lambda invoke`, whose `--cli-binary-format` flag exists only in AWS CLI v2 (which CloudShell has). Expect to correct them on the first pass, and record what happened.
 
 Run in CloudShell as an administrator. Every command is for the throwaway resources it creates; none names a real key.
 

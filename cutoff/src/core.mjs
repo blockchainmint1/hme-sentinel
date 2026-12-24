@@ -77,8 +77,14 @@ export function configFromEnv(env) {
 
 /** The first tripwire wins: a later one never moves the deadline. */
 export async function sever(ports, config, trigger, now) {
-  const state = await ports.readState();
-  if (state.status !== STATUS.watching) {
+  // Only a cutoff still inside its window blocks a new one. After a stand-down or a destroy,
+  // a fresh tripwire cuts again: if someone restored the keys without resetting the state,
+  // ignoring it would leave them unguarded. Unreadable state must not stop a cut either.
+  const preErrors = [];
+  let state;
+  try { state = await ports.readState(); }
+  catch (e) { state = { status: STATUS.watching }; preErrors.push(`read state: ${e instanceof Error ? e.message : String(e)}`); }
+  if (state.status === STATUS.severed) {
     return { action: 'none', reason: `already ${state.status}`, id: state.id };
   }
   if (!trigger.manual) {
@@ -91,7 +97,7 @@ export async function sever(ports, config, trigger, now) {
 
   const id = ports.newId();
   const deadline = new Date(now.getTime() + config.windowSeconds * 1000).toISOString();
-  const errors = [];
+  const errors = [...preErrors];
   const attempt = async (label, fn) => {
     try { await fn(); } catch (e) { errors.push(`${label}: ${e instanceof Error ? e.message : String(e)}`); }
   };
@@ -101,7 +107,7 @@ export async function sever(ports, config, trigger, now) {
   for (const user of config.callerUsers) await attempt(`deactivate access keys of ${user}`, () => ports.deactivateAccessKeys(user));
   for (const name of config.pauseParameters) await attempt(`pause ${name}`, () => ports.setPause(name));
 
-  const next = { status: STATUS.severed, id, at: now.toISOString(), deadline, trigger, errors };
+  const next = { status: STATUS.severed, id, at: now.toISOString(), deadline, trigger, errors, previous: state.id ?? null };
   // If the state cannot be saved the deadline cannot run; say so loudly and let the caller fail.
   await ports.writeState(next);
   await attempt('notify application', () => ports.notify({ type: 'sentinel.sever', app: config.app, id, at: next.at, deadline }));
@@ -166,6 +172,12 @@ export function classify(event, config) {
   if (event['detail-type'] === 'AWS API Call via CloudTrail') {
     const actor = String(detail.userIdentity?.arn ?? '');
     if (actor.includes(`:assumed-role/${config.selfRoleName}/`)) return { kind: 'ignore', why: 'own action' };
+    if (detail.eventSource === 'ssm.amazonaws.com') {
+      // Arming, disarming and the all-clear are an administrator's proper acts: report, never cut.
+      const name = String(detail.requestParameters?.name ?? '');
+      if (!name.startsWith(`/sentinel/${config.app}/`)) return { kind: 'ignore', why: 'not our setting' };
+      return { kind: 'report', summary: `${detail.eventName ?? '?'} ${name} by ${actor || 'unknown'}`.slice(0, 300) };
+    }
     return { kind: 'sever', trigger: { manual: false, wire: 'api-call', summary: `${detail.eventSource ?? source} ${detail.eventName ?? '?'} by ${actor || 'unknown'}`.slice(0, 300), eventId: detail.eventID ?? null } };
   }
   if (source === 'aws.guardduty' && event['detail-type'] === 'GuardDuty Finding') {
@@ -183,5 +195,9 @@ export async function handle(event, ports, config, now) {
   const what = classify(event, config);
   if (what.kind === 'tick') return tick(ports, config, now);
   if (what.kind === 'sever') return sever(ports, config, what.trigger, now);
+  if (what.kind === 'report') {
+    await ports.alert(`[${config.app}] cutoff setting changed`, { change: what.summary });
+    return { action: 'reported', summary: what.summary };
+  }
   return { action: 'none', reason: what.why };
 }

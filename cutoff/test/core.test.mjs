@@ -421,3 +421,56 @@ test('configFromEnv builds the same shape and refuses a destroy key that is not 
   assert.throws(() => configFromEnv({ ...env, SENTINEL_DESTROY_KEYS: KEY_A.replace('1111-111111111111', '9999-999999999999') }), /not in the key list/);
   assert.throws(() => configFromEnv({ ...env, SENTINEL_WINDOW_SECONDS: '' }), /windowSeconds/);
 });
+
+test('a key reclassified to keep during a deletion retry is not requested; the incident halts', async () => {
+  const w = world();
+  await sever(w.ports, config, auto, T0);
+  w.fail.add(`schedule:${KEY_A}`);
+  await tick(w.ports, config, at(900));
+  w.fail.clear();
+  const keep = readConfig({ ...baseConfig(), keys: [{ arn: KEY_A, onDeadline: 'keep' }, { arn: KEY_B, onDeadline: 'keep' }] });
+  const r = await tick(w.ports, keep, at(960));
+  assert.deepEqual(w.scheduled, []);
+  assert.ok(r.incomplete.some((u) => u.startsWith('halted: configuration changed')));
+  assert.match(w.alerts.at(-1).subject, /HALTED/);
+});
+
+test('a halted incident still reads back from KMS a deletion whose reply was lost', async () => {
+  const w = world();
+  const s = await sever(w.ports, config, auto, T0);
+  w.fail.add(`after-schedule:${KEY_A}`);
+  await tick(w.ports, config, at(900));
+  w.fail.clear(); w.allClear = s.id;
+  await tick(w.ports, config, at(960));
+  assert.equal(w.state.status, STATUS.destroying);
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
+  assert.equal(w.scheduled.length, 1, 'read back, not requested again');
+  assert.equal(w.state.halted, undefined, 'nothing left for the late all-clear to stop');
+});
+
+test('a stand-down after an incomplete containment says so, and a failed stand-down alert fails that run', async () => {
+  const w = world();
+  w.fail.add(`disable:${KEY_A}`);
+  const s = await sever(w.ports, config, auto, T0);
+  w.allClear = s.id; w.fail.add('alert');
+  const first = await tick(w.ports, config, at(60));
+  assert.equal(first.action, 'stood-down');
+  assert.deepEqual(first.incomplete, ['alert stood-down']);
+  w.fail.delete('alert');
+  await tick(w.ports, config, at(120));
+  assert.match(w.alerts.at(-1).subject, /CONTAINMENT WAS INCOMPLETE/);
+  assert.doesNotMatch(w.alerts.at(-1).subject, /keys remain disabled/);
+  assert.deepEqual(w.alerts.at(-1).body.leftUndone, [`disable ${KEY_A}`]);
+});
+
+test('the record is saved before a message is sent: a failed save sends nothing', async () => {
+  const w = world();
+  await sever(w.ports, config, auto, T0);
+  const save = w.ports.writeState;
+  w.ports.writeState = async (state) => { if (state.announced) throw new Error('save refused'); await save(state); };
+  await assert.rejects(tick(w.ports, config, at(900)), /save refused/);
+  assert.equal(w.notices.some((n) => n.type === 'sentinel.destroy'), false);
+  w.ports.writeState = save;
+  await tick(w.ports, config, at(960));
+  assert.equal(w.notices.filter((n) => n.type === 'sentinel.destroy').length, 1);
+});

@@ -24,14 +24,22 @@ Expected: the same commit printed back, and every test passing.
 export AWS_PAGER=""; aws sts get-caller-identity --query '[Account,Arn]' --output text; echo "region ${AWS_REGION:-$AWS_DEFAULT_REGION}"
 ```
 
-Check the account and region are the test ones before going on. Then start this run's record:
+Check the account and region are the test ones before going on. Then confirm the account holds nothing the drill could matter to. These only read:
+
+```bash
+aws kms list-aliases --query 'Aliases[?!starts_with(AliasName, `alias/aws/`)].[AliasName,TargetKeyId]' --output text; aws lambda list-functions --query 'Functions[].FunctionName' --output text; aws iam list-users --query 'Users[].UserName' --output text
+```
+
+Every key, function and user listed there is out of scope and must not be touched. If any of them is funded or live and you cannot rule out an effect on it, stop and use a separate throwaway account. Never loosen an account guardrail to get the drill through.
+
+Then start this run's record. It holds names and identifiers only, never a credential:
 
 ```bash
 RUN=$(date +%s); APP="drill-$RUN"; REC=~/sentinel-$APP.env; ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 printf 'RUN=%s\nAPP=%s\nACCOUNT=%s\n' "$RUN" "$APP" "$ACCOUNT" > "$REC"; cat "$REC"
 ```
 
-If CloudShell times out later, `source` that file to get the names back.
+If CloudShell times out later, `source` that file to get the names back, and run the identity command above again before doing anything else.
 
 ## 2. Confirm events will be delivered
 
@@ -43,18 +51,18 @@ Expected: at least one trail with `true`, management events included, read and w
 
 ## 3. Create the throwaway resources
 
-Each command stops on a name that already exists.
+Each command stops on a name that already exists, and on a lookup that fails: a failed lookup is never read as "free".
 
 ```bash
 KEY=$(aws kms create-key --description "sentinel $APP throwaway" --query KeyMetadata.Arn --output text) && echo "KEY=$KEY" >> "$REC" && echo "$KEY"
 ```
 
 ```bash
-aws iam create-user --user-name "sentinel-$APP" --query User.Arn --output text && echo "USER=sentinel-$APP" >> "$REC" && aws iam create-access-key --user-name "sentinel-$APP" --query 'AccessKey.[AccessKeyId,Status]' --output text
+USER_ARN=$(aws iam create-user --user-name "sentinel-$APP" --query User.Arn --output text) && echo "USER_ARN=$USER_ARN" >> "$REC" && AKID=$(aws iam create-access-key --user-name "sentinel-$APP" --query AccessKey.AccessKeyId --output text) && echo "AKID=$AKID" >> "$REC" && echo "$USER_ARN $AKID"
 ```
 
 ```bash
-[ -z "$(aws sns list-topics --query "Topics[?ends_with(TopicArn, ':sentinel-$APP')].TopicArn" --output text)" ] && TOPIC=$(aws sns create-topic --name "sentinel-$APP" --query TopicArn --output text) && echo "TOPIC=$TOPIC" >> "$REC" && aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint YOUR-EMAIL
+T=$(aws sns list-topics --query "Topics[?ends_with(TopicArn, ':sentinel-$APP')].TopicArn" --output text) && [ -z "$T" ] && TOPIC=$(aws sns create-topic --name "sentinel-$APP" --query TopicArn --output text) && echo "TOPIC=$TOPIC" >> "$REC" && aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint YOUR-EMAIL
 ```
 
 Confirm the subscription from the email, then check it:
@@ -66,7 +74,13 @@ aws sns list-subscriptions-by-topic --topic-arn "$TOPIC" --query 'Subscriptions[
 Expected: a full ARN, not `PendingConfirmation`.
 
 ```bash
-[ "$(aws ssm get-parameters-by-path --path "/sentinel/$APP" --query 'length(Parameters)' --output text)" = "0" ] && cat > ~/sentinel-$APP.json <<EOF
+N=$(aws ssm get-parameters-by-path --path "/sentinel/$APP" --query 'length(Parameters)' --output text) && [ "$N" = "0" ] && S=$(aws cloudformation describe-stacks --stack-name "hme-sentinel-$APP-cutoff" 2>&1 || true) && case "$S" in *"does not exist"*) echo "FREE: settings path and stack name are unused";; *) echo "STOP: could not confirm the stack name is unused";; esac
+```
+
+Go on only if that printed `FREE`. The installer must create a new stack here, never update one.
+
+```bash
+cat > ~/sentinel-$APP.json <<EOF
 [
   { "ParameterKey": "AppName", "ParameterValue": "$APP" },
   { "ParameterKey": "KeyArns", "ParameterValue": "$KEY" },
@@ -78,10 +92,10 @@ Expected: a full ARN, not `PendingConfirmation`.
   { "ParameterKey": "GuardDutyMinSeverity", "ParameterValue": "0" }
 ]
 EOF
-./install/install.sh "$APP" ~/sentinel-$APP.json "$ACCOUNT" && echo "STACK=hme-sentinel-$APP-cutoff" >> "$REC"
+./install/install.sh "$APP" ~/sentinel-$APP.json "$ACCOUNT"; STACK_ID=$(aws cloudformation describe-stacks --stack-name "hme-sentinel-$APP-cutoff" --query 'Stacks[0].StackId' --output text) && echo "STACK_ID=$STACK_ID" >> "$REC"; cat "$REC"
 ```
 
-Expected: `Installed. Not armed by this script.`, an armed setting of `missing`, `function URL: none`, and a `CodeSha256` equal to `install/CODE-SHA256`.
+Expected: `Installed. Not armed by this script.`, an armed setting of `missing`, `function URL: none`, and a `CodeSha256` equal to both `install/CODE-SHA256` and the hash named in the clearance. The stack id is recorded even if the install failed part-way, so clean-up can remove what was created.
 
 ## 4. Check what the function is allowed to do, before testing it
 
@@ -101,7 +115,7 @@ Confirm, reading Effect, Action and Resource of every statement:
 aws kms get-key-policy --key-id "$KEY" --policy-name default --query Policy --output text; aws kms list-grants --key-id "$KEY" --query 'Grants[].GranteePrincipal' --output text; aws lambda get-policy --function-name "$ROLE" --query Policy --output text
 ```
 
-Expected: the default key policy, no grants, and a function policy that lets only `events.amazonaws.com` invoke, each statement tied to one of this stack's rules.
+Expected: the default key policy, no grants, and a function policy that lets only `events.amazonaws.com` invoke, each statement tied to one of this stack's rules. Beyond that, anyone in the account whose own permissions include `lambda:InvokeFunction` can invoke it; for the drill that must be you alone.
 
 ## Test 1: a tripwire is detected and, disarmed, only alerts
 
@@ -133,7 +147,7 @@ A manual sever works while disarmed. That makes permission to invoke this functi
 aws lambda invoke --function-name "hme-sentinel-$APP-cutoff" --cli-binary-format raw-in-base64-out --payload '{"sentinel":"sever","reason":"drill test 2"}' /dev/stdout
 ```
 
-Expected: `"action":"severed"` with an `id` and a `deadline` two minutes out, and no `incomplete` list. A SEVERED email with the same id. Give the all-clear at once:
+Expected: `"action":"severed"` with an `id` and a `deadline` two minutes out, and `"StatusCode": 200` with **no** `FunctionError` line. A `FunctionError` means a step is still owed: stop, and read the key state and the state setting before deciding anything. Do not simply run it again. A SEVERED email with the same id. Give the all-clear at once:
 
 ```bash
 ID=THE-ID; aws ssm put-parameter --name "/sentinel/$APP/all-clear" --value "$ID" --type String --overwrite
@@ -165,7 +179,7 @@ Expected: `Enabled`. Possibly a DISARMED email for the `EnableKey` call. Leave t
 aws lambda invoke --function-name "hme-sentinel-$APP-cutoff" --cli-binary-format raw-in-base64-out --payload '{"sentinel":"sever","reason":"drill test 3"}' /dev/stdout
 ```
 
-Expected: `"action":"severed"` with a **different** id. Do nothing.
+Expected: `"action":"severed"` with a **different** id, and no `FunctionError`. Do nothing.
 
 ```bash
 for i in $(seq 1 20); do K=$(aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate]' --output text); case "$K" in PendingDeletion*) break;; esac; sleep 15; done; echo "$K"; aws ssm get-parameter --name "/sentinel/$APP/state" --query Parameter.Value --output text
@@ -185,21 +199,21 @@ For each test: the incident id, the times, every email received, the key state, 
 
 ## Clean up
 
-Only what this run recorded. Run `cat "$REC"` first and check every line.
+Only what this run recorded. Run `source "$REC"; cat "$REC"` first, check every line, and check the identity command still shows the test account.
 
 ```bash
-aws cloudformation delete-stack --stack-name "hme-sentinel-$APP-cutoff" && aws cloudformation wait stack-delete-complete --stack-name "hme-sentinel-$APP-cutoff" && echo "stack gone"
+aws cloudformation delete-stack --stack-name "$STACK_ID" && aws cloudformation wait stack-delete-complete --stack-name "$STACK_ID" && echo "stack gone"
 ```
 
 ```bash
-for k in $(aws iam list-access-keys --user-name "sentinel-$APP" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do aws iam delete-access-key --user-name "sentinel-$APP" --access-key-id "$k"; done; aws iam delete-user --user-name "sentinel-$APP"
+K=$(aws iam list-access-keys --user-name "sentinel-$APP" --query 'AccessKeyMetadata[].AccessKeyId' --output text) && [ "$K" = "$AKID" ] && aws iam delete-access-key --user-name "sentinel-$APP" --access-key-id "$AKID" && aws iam delete-user --user-name "sentinel-$APP" && echo "user gone"
 ```
 
 ```bash
-aws sns delete-topic --topic-arn "$TOPIC"; for p in state all-clear armed; do aws ssm delete-parameter --name "/sentinel/$APP/$p"; done
+aws sns delete-topic --topic-arn "$TOPIC"; for p in state all-clear; do aws ssm delete-parameter --name "/sentinel/$APP/$p"; done
 ```
 
-A `ParameterNotFound` for `armed` is expected: the drill never created it.
+If the user command printed nothing, the user holds a credential this run did not create: stop and look before deleting anything. The `armed` setting was never created; leave it alone.
 
 ```bash
 aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate]' --output text
@@ -207,7 +221,7 @@ aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate
 
 Expected: `PendingDeletion`; the key removes itself. If the drill stopped early and the key is `Enabled` or `Disabled`, schedule it yourself: `aws kms schedule-key-deletion --key-id "$KEY" --pending-window-in-days 7`.
 
-The log group `/aws/lambda/hme-sentinel-$APP-cutoff` is kept on purpose, as the drill's record. Delete it when the record has been copied out.
+The log group `/aws/lambda/hme-sentinel-$APP-cutoff` is kept on purpose, as the drill's record; confirm it is still there. Keep the record, the emails and the outputs private.
 
 ## If install fails
 

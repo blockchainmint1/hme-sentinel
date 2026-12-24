@@ -85,6 +85,7 @@ export function configFromEnv(env) {
 }
 
 const MAX_SEEN = 40;
+const LATE_CLEAR = 'all-clear arrived after deletion began';
 const msg = (e) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 const sameSet = (x, y) => x.length === y.length && [...x].sort().join('\n') === [...y].sort().join('\n');
 const destroySet = (config) => config.keys.filter((k) => k.onDeadline === 'destroy').map((k) => k.arn);
@@ -122,7 +123,12 @@ function alertText(kind, state, config) {
   const left = unfinished(state).filter((u) => !u.startsWith('alert '));
   const body = { id, deadline: state.deadline, trigger: state.trigger, unfinished: left, errors: state.errors ?? [] };
   if (kind === 'severed') return [`[${config.app}] SEVERED ${left.length ? 'INCOMPLETE ' : ''}- all-clear id ${id} before ${state.deadline}`, body];
-  if (kind === 'stood-down') return [`[${config.app}] all-clear accepted for ${id}; nothing was scheduled for deletion; keys remain disabled until restored by hand`, { ...body, leftUndone: state.leftUndone ?? [] }];
+  if (kind === 'stood-down') {
+    const undone = state.leftUndone ?? [];
+    // Never claim a containment that did not complete.
+    const tail = undone.length ? `CONTAINMENT WAS INCOMPLETE (${undone.length} step(s) never confirmed), check every key and login by hand` : 'keys remain disabled until restored by hand';
+    return [`[${config.app}] all-clear accepted for ${id}; nothing was scheduled for deletion; ${tail}`, { ...body, leftUndone: undone }];
+  }
   if (kind === 'expired') return [`[${config.app}] window passed for ${id}; nothing is marked for deletion; keys remain disabled`, body];
   if (kind === 'halted') return [`[${config.app}] HALTED ${id}: ${state.halted}. Nothing will be deleted. Needs an administrator`, body];
   if (kind === 'late-clear') return [`[${config.app}] all-clear for ${id} came after deletion began: NOT stood down. Cancel each pending deletion by hand`, { ...body, deletion: state.deletion }];
@@ -130,8 +136,15 @@ function alertText(kind, state, config) {
   return [`[${config.app}] ${kind} ${id}`, body];
 }
 
-/** Try everything still owed. Mutates `state`; returns true if anything changed. */
-async function work(ports, config, state) {
+const configMatches = (state, config) => sameSet(state.keys, config.keys.map((k) => k.arn)) && sameSet(state.destroy, destroySet(config));
+
+/**
+ * Try everything still owed. Mutates `state`; returns true if anything changed.
+ * With `persist`, the record is saved before any message is sent, so a message is never
+ * sent for a step the record does not know about. Delivery is still at least once: a
+ * message can repeat if the save after sending fails. Each carries the incident id.
+ */
+async function work(ports, config, state, persist = true) {
   const t = state.todo;
   const errors = [];
   let changed = false;
@@ -146,21 +159,27 @@ async function work(ports, config, state) {
   await drain(t.users, 'deactivate access keys of', (u) => ports.deactivateAccessKeys(u));
   await drain(t.pause, 'pause', (n) => ports.setPause(n));
 
-  if (state.status === STATUS.destroying && !state.halted) {
+  if (state.status === STATUS.destroying) {
     for (const [arn, d] of Object.entries(state.deletion)) {
       if (d.date) continue;
       try {
-        // Ask KMS first: a request that succeeded but was never recorded must not be repeated or lost.
+        // Ask KMS first, halted or not: a request that succeeded but was never recorded must be found.
         const seen = ports.keyStatus ? await ports.keyStatus(arn) : null;
-        if (seen?.pendingDeletion) d.date = seen.deletionDate ?? 'pending';
-        else d.date = (await ports.scheduleKeyDeletion(arn, config.deletionDays)) ?? 'pending';
+        if (seen?.pendingDeletion) { d.date = seen.deletionDate ?? 'pending'; changed = true; continue; }
+        // A new request only if nothing has halted the incident and the key is still marked for it today.
+        if (state.halted) continue;
+        if (!configMatches(state, config)) { state.halted = 'configuration changed since the cut'; t.alerts.push('halted'); changed = true; continue; }
+        d.date = (await ports.scheduleKeyDeletion(arn, config.deletionDays)) ?? 'pending';
         changed = true;
       } catch (e) { errors.push(`schedule deletion ${arn}: ${msg(e)}`); }
     }
-    if (Object.values(state.deletion).every((d) => d.date) && !state.announced) {
-      state.announced = true; t.notices.push('destroy'); t.alerts.push('destroy'); changed = true;
+    if (Object.values(state.deletion).every((d) => d.date)) {
+      if (!state.announced) { state.announced = true; t.notices.push('destroy'); t.alerts.push('destroy'); changed = true; }
+      // A late all-clear has nothing left to stop once every key has a date.
+      if (state.halted === LATE_CLEAR) { delete state.halted; changed = true; }
     }
   }
+  if (persist && changed && (t.notices.length || t.alerts.length)) await ports.writeState(state);
   await drain(t.notices, 'notice', (kind) => ports.notify(kind === 'destroy'
     ? { type: 'sentinel.destroy', app: config.app, id: state.id, at: state.destroyAt, eraseAfter: state.eraseAfter }
     : { type: 'sentinel.sever', app: config.app, id: state.id, at: state.at, deadline: state.deadline }));
@@ -226,7 +245,7 @@ export async function sever(ports, config, trigger, now) {
   // Containment before the record, for speed; then the record before any message that names it.
   const hold = { notices: next.todo.notices, alerts: next.todo.alerts };
   next.todo.notices = []; next.todo.alerts = [];
-  await work(ports, config, next);
+  await work(ports, config, next, false);
   next.todo.notices = hold.notices; next.todo.alerts = hold.alerts;
   try { await ports.writeState(next); }
   catch (e) {
@@ -254,7 +273,7 @@ export async function tick(ports, config, now) {
   if (state.status === STATUS.destroying && allClear === state.id && !state.lateClear) {
     // Too late to stand down, but it does stop any deletion not yet requested. Decided before any retry.
     state.lateClear = true; changed = true;
-    if (Object.values(state.deletion).some((d) => !d.date)) state.halted = 'all-clear arrived after deletion began';
+    if (Object.values(state.deletion).some((d) => !d.date) && !state.halted) state.halted = LATE_CLEAR;
     state.todo.alerts.push('late-clear');
   }
   if (await work(ports, config, state)) changed = true;
@@ -271,7 +290,7 @@ export async function tick(ports, config, now) {
     state.todo = { disable: [], users: [], pause: [], notices: [], alerts: ['stood-down'] }; // an administrator has taken over
     await ports.writeState(state);
     await work(ports, config, state).then(save);
-    return { action: 'stood-down', id: state.id };
+    return result('stood-down', state);
   }
   if (state.halted || state.expired || now.getTime() < Date.parse(state.deadline)) {
     await save(changed);
@@ -279,7 +298,7 @@ export async function tick(ports, config, now) {
   }
 
   // The deadline. Nothing destructive unless today's configuration is the one the incident began under.
-  if (!sameSet(state.keys, config.keys.map((k) => k.arn)) || !sameSet(state.destroy, destroySet(config))) {
+  if (!configMatches(state, config)) {
     state.halted = 'configuration changed since the cut'; state.todo.alerts.push('halted');
   } else if (state.destroy.length === 0) {
     state.expired = true; state.todo.alerts.push('expired'); // sever-only: no deletion, no erase notice

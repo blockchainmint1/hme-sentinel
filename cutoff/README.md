@@ -14,7 +14,7 @@ One function, started only by tripwire rules and a one-minute tick, in the accou
 
 **Deletion is one-way in the record too.** The set of keys that may be deleted is fixed when the incident starts. That deletion has begun is recorded before the first request is made, each key's actual deletion date is read back from KMS, and from that point the incident can never read as stood down. An all-clear that arrives after that stops any request not yet made, and is answered with an alert listing every key and its date.
 
-**It halts when it is unsure.** A stored record it cannot read or that fails its checks, or a configuration that changed during an incident, stops everything destructive. Keys are still disabled; nothing is deleted until an administrator steps in.
+**It halts when it is unsure.** A stored record it cannot read or that fails its checks, or a configuration that changed during an incident, stops everything destructive. The configuration is checked again before every single deletion request. Keys are still disabled; nothing is deleted until an administrator steps in.
 
 After a stand-down or a finished destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded. The same event delivered twice is not a new incident.
 
@@ -91,3 +91,4 @@ The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate
 - The record lives in one Parameter Store setting with one writer. Parameter Store keeps earlier versions as history, but there is no conditional write. The function's role holds the deletion permission itself, so the countdown in the code does not bind anyone who takes over that role.
 - The tamper rules were written from documentation, not from captured events, and the function they call may be the thing tampered with. They are a second line, not a guarantee.
 - An event that fails every retry is sent to the alert topic. Missed ticks are not separately detected.
+- Notices and alerts are delivered at least once. The record is saved before a message is sent, so nothing is announced that the record does not hold, but a message can repeat if the save after sending fails. Every message carries the incident id; a receiver must treat a repeat as the same event.

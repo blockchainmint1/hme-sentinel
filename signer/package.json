@@ -1,0 +1,30 @@
+{
+  "name": "hme-signer-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=2 test/*.test.ts",
+    "typecheck": "tsgo -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "3.1194.0",
+    "@aws-sdk/client-kms": "3.1194.0",
+    "@aws-sdk/client-secrets-manager": "3.1194.0",
+    "@aws-sdk/client-ssm": "3.1194.0",
+    "@bitcoinerlab/secp256k1": "1.2.0",
+    "@types/aws-lambda": "8.10.165",
+    "@types/node": "26.6.12",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "bitcoinjs-lib": "7.0.2",
+    "esbuild": "0.28.2",
+    "ethers": "6.17.0"
+  }
+}

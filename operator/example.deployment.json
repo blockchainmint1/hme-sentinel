@@ -1,0 +1,8 @@
+{
+  "environments": {
+    "staging": { "account": "111122223333", "region": "us-east-1", "stem": "tsd-staging" },
+    "production": { "account": "444455556666", "region": "us-east-1", "stem": "tsd-prod" }
+  },
+  "administrator": { "ssoRoleName": "AWSReservedSSO_AdministratorAccess_0123456789abcdef", "sessionName": "admin@example.com" },
+  "alertEmail": "admin@example.com"
+}

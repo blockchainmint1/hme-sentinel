@@ -1,0 +1,111 @@
+{
+  "applicationId": "tsd",
+  "bridgeHosts": {
+    "production": "bridge.example.com",
+    "staging": "staging.bridge.example.com"
+  },
+  "claimMaxLifetimeSeconds": 600,
+  "decoders": [
+    "evm-erc20-transfer",
+    "txc-p2pkh"
+  ],
+  "operations": {
+    "usdc-payout": {
+      "status": "enabled",
+      "caps": {
+        "perItem": "10000000000",
+        "hourCount": 15,
+        "hourAmount": "10000000000",
+        "dayCount": 50,
+        "dayAmount": "24000000000"
+      }
+    },
+    "txc-gas-topup": {
+      "status": "enabled",
+      "caps": {
+        "perItem": "2000000",
+        "hourCount": 20,
+        "hourAmount": "40000000",
+        "dayCount": 60,
+        "dayAmount": "120000000"
+      }
+    },
+    "tsd-grant": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "tsd-revoke": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "evm-sweep": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "txc-collection": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "native-conversion": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "parking-hot-to-cold": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "cctp-transfer": {
+      "status": "not-enabled",
+      "caps": null
+    },
+    "refill": {
+      "status": "never",
+      "caps": null
+    },
+    "issuer-change": {
+      "status": "never",
+      "caps": null
+    },
+    "policy-change": {
+      "status": "never",
+      "caps": null
+    }
+  },
+  "payout": {
+    "approvalAboveUnits": "2000000000",
+    "approvalMaxLifetimeSeconds": 3600,
+    "fundingConfirmations": {
+      "tiers": [
+        {
+          "uptoTsdUnits": "50000000000",
+          "confirmations": 1
+        },
+        {
+          "uptoTsdUnits": "500000000000",
+          "confirmations": 3
+        }
+      ],
+      "above": 6
+    },
+    "omniPropertyId": 39,
+    "networks": {
+      "ethereum": {
+        "chainId": 1,
+        "usdcContract": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "maxFeePerGasWei": "500000000000",
+        "maxGasLimit": 120000
+      },
+      "base": {
+        "chainId": 8453,
+        "usdcContract": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "maxFeePerGasWei": "50000000000",
+        "maxGasLimit": 120000
+      }
+    }
+  },
+  "txc": {
+    "addressVersion": 66,
+    "maxFeeSats": "200000",
+    "inputMinConfirmations": 1
+  }
+}

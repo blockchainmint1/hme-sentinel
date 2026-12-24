@@ -1,0 +1,18 @@
+{
+  "applicationId": "tsd",
+  "environment": "staging",
+  "mode": "shadow",
+  "awsAccountId": "REPLACE_12_DIGIT_ACCOUNT",
+  "region": "REPLACE_REGION",
+  "identity": { "keyId": "tsd-staging-signer-identity", "kmsKeyArn": "REPLACE_IDENTITY_KEY_ARN" },
+  "keys": {
+    "txc-gas": { "kmsKeyArn": "REPLACE_KEY_ARN", "backend": "kms-native", "compressedPublicKey": "REPLACE_FROM_G1_MANIFEST" },
+    "ethereum-payout": { "kmsKeyArn": "REPLACE_KEY_ARN", "backend": "kms-native", "compressedPublicKey": "REPLACE_FROM_G1_MANIFEST" },
+    "base-payout": { "kmsKeyArn": "REPLACE_KEY_ARN", "backend": "kms-native", "compressedPublicKey": "REPLACE_FROM_G1_MANIFEST" }
+  },
+  "evmKeyRefs": { "ethereum": "ethereum-payout", "base": "base-payout" },
+  "txcGasKeyRef": "txc-gas",
+  "ledgerTable": "tsd-signer-ledger",
+  "pauseParameters": { "global": "/signer/pause/global", "application": "/signer/pause/tsd" },
+  "rpcSecretName": "tsd-signer/rpc"
+}

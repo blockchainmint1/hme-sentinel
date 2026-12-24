@@ -2,7 +2,7 @@
 
 A signing service for applications that hold keys on behalf of their users, built so that the application can decide what should be signed but cannot sign, and so that the service cuts its own access to the keys when something looks wrong.
 
-**Status: early.** The cutoff in this repository is new code with offline tests only. It has not been run against AWS, has not been independently reviewed, and protects nothing yet. The signer itself is developed elsewhere and will move here once its current review closes. Do not rely on this for real keys today.
+**Status: early.** Everything here has offline tests only. Nothing has been run against AWS, the code as it stands in this repository has not been independently reviewed, and it protects nothing yet. Do not rely on this for real keys today.
 
 ## The idea
 
@@ -13,6 +13,8 @@ A signing service for applications that hold keys on behalf of their users, buil
 
 | Path | What it is |
 |---|---|
+| [`signer/`](signer/) | The signer: pulls work, decodes and checks it, applies limits, writes the ledger, asks KMS to sign |
+| [`operator/`](operator/) | The install blocks an administrator runs to set the signer up in an AWS account |
 | [`cutoff/`](cutoff/) | The tripwire cutoff: one small function, its install template and its tests |
 | [`docs/design.md`](docs/design.md) | The target design and what it does and does not protect against |
 

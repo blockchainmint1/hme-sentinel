@@ -79,12 +79,12 @@ test('3 unfunded order', async () => {
 });
 
 test('4 missing approval above the threshold', async () => {
-  const w = world(); fund(w, 600_000_000_000n, 6);
+  const w = world(); fund(w, 600_000_000_000n, 8);
   const big = { tx: { amount: 6_000_000_000n }, facts: { amountUnits: '6000000000', funding: [{ txid: FUNDING_TXID, inbox: INBOX, tsdUnits: '600000000000' }] } };
   refusedWith(w, await payout(w, big), 'missing-approval');
   const approval = { id: 'appr-9', approver: 'owner', channel: 'telegram-bridge', decidedAt: '2026-12-20T11:50:00Z', expiresAt: '2026-12-20T11:59:00Z' };
   refusedWith(w, await payout(w, { ...big, facts: { ...big.facts, approval } }), 'approval-expired');
-  const ok = await payout(w, { ...big, facts: { ...big.facts, approval: { ...approval, expiresAt: '2026-12-20T12:50:00Z' } } });
+  const ok = await payout(w, { ...big, facts: { ...big.facts, approval: { ...approval, expiresAt: '2026-12-20T12:20:00Z' } } });
   assert.equal(ok.decision, 'signed');
   assert.deepEqual({ channel: w.ledger.rows.at(-1)!.approval!.channel, reference: w.ledger.rows.at(-1)!.approval!.reference }, { channel: 'telegram-bridge', reference: 'appr-9' });
 });
@@ -93,7 +93,7 @@ test('5 over the daily cap, and the hourly and per-item caps', async () => {
   const w = world();
   const one = async (n: number, units: bigint) => {
     const txid = n.toString(16).padStart(64, '0');
-    fund(w, units * 100n, 6, txid);
+    fund(w, units * 100n, 8, txid);
     const approval = { id: `a-${n}`, approver: 'owner', channel: 'telegram-bridge', decidedAt: w.clock.now.toISOString(), expiresAt: new Date(w.clock.now.getTime() + 600_000).toISOString() };
     return payout(w, { orderId: `cap-${n}`, tx: { amount: units, nonce: n }, facts: { amountUnits: units.toString(), nonce: String(n), approval, funding: [{ txid, inbox: INBOX, tsdUnits: (units * 100n).toString() }] } });
   };
@@ -265,10 +265,10 @@ test('malformed requests are refused with a row', async () => {
   assert.equal(w.ledger.rows.length, 5);
 });
 
-test('approval lifetime: sixty minutes from the decision, queue time included', async () => {
-  const w = world(); fund(w, 600_000_000_000n, 6);
+test('approval lifetime: thirty minutes from the decision, queue time included', async () => {
+  const w = world(); fund(w, 600_000_000_000n, 8);
   const big = { tx: { amount: 6_000_000_000n }, facts: { amountUnits: '6000000000', funding: [{ txid: FUNDING_TXID, inbox: INBOX, tsdUnits: '600000000000' }] } };
-  const approval = { id: 'appr-9', approver: 'owner', channel: 'telegram-bridge', decidedAt: '2026-12-20T11:50:00Z', expiresAt: '2026-12-20T12:50:01Z' };
+  const approval = { id: 'appr-9', approver: 'owner', channel: 'telegram-bridge', decidedAt: '2026-12-20T11:50:00Z', expiresAt: '2026-12-20T12:20:01Z' };
   refusedWith(w, await payout(w, { ...big, facts: { ...big.facts, approval } }), 'approval-lifetime-too-long');
 });
 

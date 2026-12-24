@@ -4,7 +4,7 @@
     "production": "bridge.example.com",
     "staging": "staging.bridge.example.com"
   },
-  "claimMaxLifetimeSeconds": 600,
+  "claimMaxLifetimeSeconds": 900,
   "decoders": [
     "evm-erc20-transfer",
     "txc-p2pkh"
@@ -73,39 +73,39 @@
   },
   "payout": {
     "approvalAboveUnits": "2000000000",
-    "approvalMaxLifetimeSeconds": 3600,
+    "approvalMaxLifetimeSeconds": 1800,
     "fundingConfirmations": {
       "tiers": [
         {
-          "uptoTsdUnits": "50000000000",
-          "confirmations": 1
+          "uptoTsdUnits": "20000000000",
+          "confirmations": 2
         },
         {
-          "uptoTsdUnits": "500000000000",
-          "confirmations": 3
+          "uptoTsdUnits": "200000000000",
+          "confirmations": 4
         }
       ],
-      "above": 6
+      "above": 8
     },
     "omniPropertyId": 39,
     "networks": {
       "ethereum": {
         "chainId": 1,
         "usdcContract": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-        "maxFeePerGasWei": "500000000000",
-        "maxGasLimit": 120000
+        "maxFeePerGasWei": "300000000000",
+        "maxGasLimit": 100000
       },
       "base": {
         "chainId": 8453,
         "usdcContract": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-        "maxFeePerGasWei": "50000000000",
-        "maxGasLimit": 120000
+        "maxFeePerGasWei": "30000000000",
+        "maxGasLimit": 100000
       }
     }
   },
   "txc": {
     "addressVersion": 66,
-    "maxFeeSats": "200000",
-    "inputMinConfirmations": 1
+    "maxFeeSats": "150000",
+    "inputMinConfirmations": 2
   }
 }

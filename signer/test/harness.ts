@@ -138,7 +138,7 @@ export function payoutFacts(o: Record<string, unknown> = {}): Record<string, unk
   return { network: 'ethereum', payoutAddress: RECIPIENT, amountUnits: '1000000000', nonce: '7', funding: [{ txid: FUNDING_TXID, inbox: INBOX, tsdUnits: '100000000000' }], reservationId: 'res-1', ...o };
 }
 
-export function fund(w: World, tsdUnits = 100_000_000_000n, confirmations = 6, txid = FUNDING_TXID): void {
+export function fund(w: World, tsdUnits = 100_000_000_000n, confirmations = 8, txid = FUNDING_TXID): void {
   w.evidence.omni.set(`${txid}:${INBOX}`, { valid: true, confirmations, propertyId: 39, amountUnits: tsdUnits });
 }
 

@@ -236,3 +236,53 @@ test('shadow mode pulls and reports with the identity key and never touches an o
   assert.equal(w.kms.calls.length, 0);
   assert.deepEqual([...new Set(b.kmsCalls)], [IDENTITY_ARN]);
 });
+
+// A run can be cut off by the platform at any instant. These three tests stop a run at the three
+// places that matter and show what the next run does. "Cut off" is simulated by an error thrown at
+// that point: like a termination, nothing after it runs.
+const oneOrder = (w: World) => leased(w.item('usdc-payout', 'order-1', payoutTx(), payoutFacts()));
+
+test('cut off during the decision, before anything is recorded: no decision exists, and the next run decides and signs once', async () => {
+  const w = world(), b = bridge(w); fund(w);
+  b.state.work = { v: 1, items: [oneOrder(w)] };
+  w.ledger.failWrites = true; // the run dies before the ledger holds anything
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, undecided: 1 });
+  assert.deepEqual([w.ledger.rows.length, w.kms.calls.length, b.results.length], [0, 0, 0], 'nothing recorded, nothing signed, nothing sent');
+  w.ledger.failWrites = false;
+  b.state.work = { v: 1, items: [oneOrder(w)] }; // the lease runs out and the bridge offers it again
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, acknowledged: 1 }, 'a first decision, not a repeat');
+  assert.deepEqual([w.kms.calls.length, b.results[0]!['decision'], b.results[0]!['reason']], [1, 'signed', 'within-policy']);
+});
+
+test('cut off after the decision is recorded, before delivery: the next run repeats the same bytes and signs nothing new', async () => {
+  const w = world(), b = bridge(w); fund(w);
+  b.state.work = { v: 1, items: [oneOrder(w)] };
+  const post = b.poll.client.postResult.bind(b.poll.client);
+  b.poll.client.postResult = async () => { throw new Error('run cut off before the result left'); };
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, failedPosts: 1 });
+  assert.deepEqual([w.kms.calls.length, b.results.length], [1, 0], 'signed and recorded, never delivered');
+  const [stored] = [...w.ledger.signatures.values()];
+  assert.equal(w.ledger.signatures.size, 1);
+  const signedTx = stored!.signedTx;
+  b.poll.client.postResult = post;
+  b.state.work = { v: 1, items: [oneOrder(w)] };
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, acknowledged: 1, redelivered: 1 });
+  assert.deepEqual([b.results[0]!['reason'], b.results[0]!['signedTx'], w.kms.calls.length], ['redelivered', signedTx, 1]);
+});
+
+test('the bridge stored the result but its acknowledgment was lost: one stored result, and a re-offer would only repeat it', async () => {
+  const w = world(), b = bridge(w); fund(w);
+  b.state.work = { v: 1, items: [oneOrder(w)] };
+  const post = b.poll.client.postResult.bind(b.poll.client);
+  b.poll.client.postResult = async result => { await post(result); throw new Error('acknowledgment lost'); };
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, failedPosts: 1 }, 'the signer cannot tell this from a failed delivery, and reports it as one');
+  assert.equal(b.results.length, 1, 'the bridge holds the result');
+  b.poll.client.postResult = post;
+  // A bridge that stored the result does not offer the item again: the next run pulls nothing.
+  b.state.work = { v: 1, items: [] };
+  assert.deepEqual(await pollOnce(b.poll), EMPTY);
+  // If it did offer it again, it would receive the identical bytes and no new signature would be made.
+  b.state.work = { v: 1, items: [oneOrder(w)] };
+  assert.deepEqual(await pollOnce(b.poll), { ...EMPTY, pulled: 1, acknowledged: 1, redelivered: 1 });
+  assert.deepEqual([b.results[1]!['signedTx'], w.kms.calls.length], [b.results[0]!['signedTx'], 1]);
+});

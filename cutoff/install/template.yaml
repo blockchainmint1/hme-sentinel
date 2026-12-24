@@ -60,8 +60,9 @@ Parameters:
   GuardDutyMinSeverity:
     Type: Number
     Default: 7
-    MinValue: 1
+    MinValue: 0
     MaxValue: 10
+    Description: GuardDuty findings at or above this severity are a tripwire. 0 turns this tripwire off, for accounts shared with unrelated workloads.
 
 Conditions:
   HasDestroy: !Not [!Equals [!Ref DestroyKeyArns, '']]
@@ -69,6 +70,7 @@ Conditions:
   HasPause: !Not [!Equals [!Ref PauseParameterName, '']]
   HasAlarms: !Not [!Equals [!Ref AlarmNames, '']]
   HasNotify: !Not [!Equals [!Ref NotifyTopicArn, '']]
+  HasGuardDuty: !Not [!Equals [!Ref GuardDutyMinSeverity, 0]]
 
 Resources:
   Role:
@@ -226,6 +228,7 @@ Resources:
 
   GuardDutyRule:
     Type: AWS::Events::Rule
+    Condition: HasGuardDuty
     Properties:
       Description: GuardDuty reported a finding at or above the chosen severity.
       EventPattern:
@@ -265,6 +268,7 @@ Resources:
     Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt CallerChangeRule.Arn }
   GuardDutyPermission:
     Type: AWS::Lambda::Permission
+    Condition: HasGuardDuty
     Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt GuardDutyRule.Arn }
   AlarmPermission:
     Type: AWS::Lambda::Permission

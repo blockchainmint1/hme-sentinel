@@ -19,7 +19,7 @@ It has no permission to enable a key, cancel a deletion, clear a pause, write th
 | Foreign key use | A listed key is used by a principal not on the allowed list |
 | Key rule change | A listed key's policy, grants, state, rotation or material is changed by anyone but the cutoff |
 | Caller change | The application's IAM user, its access keys or its permissions are changed (us-east-1 only: IAM events are delivered there) |
-| GuardDuty | A finding at or above the chosen severity |
+| GuardDuty | A finding at or above the chosen severity (set to 0 to turn off where the account also runs unrelated workloads) |
 | Alarm | A named CloudWatch alarm enters ALARM |
 | Manual | An administrator invokes the function with `{"sentinel":"sever","reason":"..."}` |
 

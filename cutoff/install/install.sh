@@ -88,11 +88,13 @@ if [ "$mode" = "--create-only" ]; then
   absent "role $stack" "NoSuchEntity" aws iam get-role --role-name "$stack"
   groups="$(aws logs describe-log-groups --log-group-name-prefix "/aws/lambda/$stack" --query 'length(logGroups)' --output text)" || stop "cannot check the log group name"
   [ "$groups" = "0" ] || stop "log group /aws/lambda/$stack already exists. Nothing was created."
+  echo "free: log group /aws/lambda/$stack"
   settings="$(aws ssm get-parameters-by-path --path "/sentinel/${app}" --query 'length(Parameters)' --output text)" || stop "cannot check the settings path"
   [ "$settings" = "0" ] || stop "settings already exist under /sentinel/${app}. Nothing was created."
-  echo "free: log group and settings path"
+  echo "free: settings path /sentinel/${app}"
   stack_id="$(aws cloudformation create-stack --stack-name "$stack" --template-body "file://$here/template.yaml" \
-    --capabilities CAPABILITY_NAMED_IAM --parameters "file://$params" --query StackId --output text)" || stop "the stack was not created"
+    --capabilities CAPABILITY_NAMED_IAM --parameters "file://$params" --query StackId --output text)" || stop "the create request did not return a stack id. The stack MAY exist: a request can succeed without its answer arriving. Do not run this again; look for stack $stack in CloudFormation and CloudTrail first."
+  case "$stack_id" in arn:aws:cloudformation:*:stack/*) ;; *) stop "the create request returned something that is not a stack id. The stack MAY exist. Do not run this again.";; esac
   echo "STACK_ID=$stack_id"
   aws cloudformation wait stack-create-complete --stack-name "$stack_id" || stop "stack creation did not complete. Stack id: $stack_id. Reconcile what it created before any clean-up."
 else

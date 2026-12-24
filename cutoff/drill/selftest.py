@@ -26,17 +26,30 @@ now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
 minute = lambda back: (now - timedelta(minutes=back)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
-def metric_data(ticks, work):
+def metric_data(ticks, work, status="Complete"):
     return {"MetricDataResults": [
-        {"Id": "ticks", "Timestamps": [minute(b) for b in ticks], "Values": [1.0] * len(ticks)},
-        {"Id": "work", "Timestamps": [minute(b) for b, _ in work], "Values": [v for _, v in work]}]}
+        {"Id": "ticks", "StatusCode": status, "Timestamps": [minute(b) for b in ticks], "Values": [1.0] * len(ticks)},
+        {"Id": "work", "StatusCode": status, "Timestamps": [minute(b) for b, _ in work], "Values": [v for _, v in work]}]}
 
 
-def alarms(state="OK"):
-    names = ["a1", "a2", "a3", "a4"]
-    return ({"StackResources": [{"ResourceType": "AWS::CloudWatch::Alarm", "PhysicalResourceId": n, "LogicalResourceId": n, "ResourceStatus": "CREATE_COMPLETE"} for n in names]},
-            {"MetricAlarms": [{"AlarmName": n, "StateValue": state if n == "a2" else "OK", "ActionsEnabled": True, "AlarmActions": [TOPIC],
-                               "Namespace": "HMESentinel" if n in ("a1", "a2") else "AWS/Lambda", "MetricName": "m", "Dimensions": [{"Name": "App", "Value": "demo"}] if n in ("a1", "a2") else []} for n in names]})
+WATCHES = {
+    "MissedTickAlarm": ("HMESentinel", "TickCompleted", "App", "demo", "breaching"),
+    "UnfinishedWorkAlarm": ("HMESentinel", "UnfinishedWork", "App", "demo", "ignore"),
+    "FunctionErrorAlarm": ("AWS/Lambda", "Errors", "FunctionName", "hme-sentinel-demo-cutoff", "notBreaching"),
+    "DeliveryFailureAlarm": ("AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "hme-sentinel-demo-cutoff-undelivered", "notBreaching"),
+}
+
+
+def alarms(change=None):
+    """The stack's resources and its four alarms; `change(alarm_by_logical_id)` spoils one."""
+    by = {logical: {"AlarmName": f"name-{logical}", "StateValue": "OK", "ActionsEnabled": True, "AlarmActions": [TOPIC], "Namespace": ns, "MetricName": m,
+                    "Dimensions": [{"Name": dim, "Value": value}], "TreatMissingData": missing} for logical, (ns, m, dim, value, missing) in WATCHES.items()}
+    if change:
+        change(by)
+    resources = [{"ResourceType": "AWS::CloudWatch::Alarm", "PhysicalResourceId": f"name-{logical}", "LogicalResourceId": logical, "ResourceStatus": "CREATE_COMPLETE"} for logical in WATCHES]
+    resources.append({"ResourceType": "AWS::Lambda::Function", "PhysicalResourceId": "hme-sentinel-demo-cutoff", "LogicalResourceId": "Function", "ResourceStatus": "CREATE_COMPLETE"})
+    resources.append({"ResourceType": "AWS::SQS::Queue", "PhysicalResourceId": "https://sqs.us-east-1.amazonaws.com/111122223333/hme-sentinel-demo-cutoff-undelivered", "LogicalResourceId": "DeliveryFailures", "ResourceStatus": "CREATE_COMPLETE"})
+    return {"StackResources": resources}, {"MetricAlarms": list(by.values())}
 
 
 def item(state, rev):
@@ -77,8 +90,28 @@ r, _ = run({**base, "cloudwatch get-metric-data": metric_data([1, 3, 4, 5], [(1,
 check("metrics: a gap in the last three minutes stops", r.returncode == 1 and "consecutive" in r.stderr, r)
 r, _ = run({**base, "cloudwatch get-metric-data": metric_data([1, 2, 3], [(1, 0.0), (2, 1.0), (3, 0.0)])}, "metrics", "demo", STACK, TOPIC)
 check("metrics: unfinished work above zero stops", r.returncode == 1, r)
-r, _ = run({**base, "cloudwatch describe-alarms": alarms("ALARM")[1], "cloudwatch get-metric-data": healthy}, "metrics", "demo", STACK, TOPIC)
+def spoiled(change):
+    return run({**base, "cloudwatch describe-alarms": alarms(change)[1], "cloudwatch get-metric-data": healthy}, "metrics", "demo", STACK, TOPIC)[0]
+r = spoiled(lambda by: by["UnfinishedWorkAlarm"].update(StateValue="ALARM"))
 check("metrics: an alarm not OK stops", r.returncode == 1 and "not OK" in r.stderr, r)
+r = spoiled(lambda by: by["MissedTickAlarm"].update(MetricName="Other"))
+check("metrics: an alarm watching another metric stops", r.returncode == 1 and "does not watch" in r.stderr, r)
+r = spoiled(lambda by: by["DeliveryFailureAlarm"].update(Dimensions=[{"Name": "QueueName", "Value": "unrelated"}]))
+check("metrics: an alarm watching another queue stops", r.returncode == 1 and "does not watch" in r.stderr, r)
+r = spoiled(lambda by: by["FunctionErrorAlarm"].update(Dimensions=[{"Name": "FunctionName", "Value": "other-function"}]))
+check("metrics: an alarm watching another function stops", r.returncode == 1 and "does not watch" in r.stderr, r)
+r = spoiled(lambda by: by["UnfinishedWorkAlarm"].update(TreatMissingData="notBreaching"))
+check("metrics: the wrong treatment of missing data stops", r.returncode == 1 and "missing data" in r.stderr, r)
+r = spoiled(lambda by: by["MissedTickAlarm"].update(AlarmActions=[TOPIC, "arn:aws:sns:us-east-1:111122223333:other"]))
+check("metrics: a second notification target stops", r.returncode == 1 and "exactly the drill topic" in r.stderr, r)
+r = spoiled(lambda by: by["MissedTickAlarm"].update(ActionsEnabled=False))
+check("metrics: actions switched off stops", r.returncode == 1, r)
+r, _ = run({**base, "cloudwatch get-metric-data": metric_data([7, 8, 9, 10], [(7, 0.0), (8, 0.0), (9, 0.0), (10, 0.0)])}, "metrics", "demo", STACK, TOPIC)
+check("metrics: three healthy but stale minutes stop", r.returncode == 1 and "newest sample" in r.stderr, r)
+r, _ = run({**base, "cloudwatch get-metric-data": metric_data([1, 2, 3], [(1, 0.0), (2, 0.0), (3, 0.0)], "PartialData")}, "metrics", "demo", STACK, TOPIC)
+check("metrics: partial data stops", r.returncode == 1 and "not Complete" in r.stderr, r)
+r, _ = run({**base, "cloudwatch get-metric-data": {**healthy, "NextToken": "more"}}, "metrics", "demo", STACK, TOPIC)
+check("metrics: an answer that continues elsewhere stops", r.returncode == 1, r)
 r, _ = run({**base, "cloudwatch get-metric-data": {"ERROR": "AccessDenied"}}, "metrics", "demo", STACK, TOPIC)
 check("metrics: a failed read stops", r.returncode == 1 and "STOP" in r.stderr, r)
 
@@ -119,11 +152,50 @@ check("check-destroy: a key not pending deletion stops", r.returncode == 1, r)
 r, _ = run({"dynamodb get-item": item({"status": "stood-down", "id": "abc"}, 3), "kms describe-key": kms(when.isoformat())}, "check-destroy", "t", KEY, "abc")
 check("check-destroy: a stood-down record stops", r.returncode == 1, r)
 
+late = {**des, "lateClear": True}
+r, _ = run({"dynamodb get-item": item(late, 4), "dynamodb scan": history([sev, sev, des, late])}, "record", "t", "--status", "destroying", "--id", "abc", "--late-clear")
+check("record: the late-clear flag is found", r.returncode == 0, r)
+r, _ = run({"dynamodb get-item": item(des, 3), "dynamodb scan": history([sev, sev, des])}, "record", "t", "--status", "destroying", "--id", "abc", "--late-clear")
+check("record: a missing late-clear flag stops", r.returncode == 1 and "came late" in r.stderr, r)
+
+todo = {n: [] for n in ("disable", "users", "pause", "notices", "alerts")}
+clean = {**late, "todo": todo}
+def reconciled(record):
+    return run({"dynamodb get-item": item(record, 4), "dynamodb scan": history([sev, sev, des, record]), "kms describe-key": kms(when.isoformat())}, "reconciled", "t", KEY, "abc")[0]
+check("reconciled: a clean, dated, once-claimed incident passes", reconciled(clean).returncode == 0, reconciled(clean))
+check("reconciled: a halt stops", reconciled({**clean, "halted": "late all-clear"}).returncode == 1, reconciled(clean))
+check("reconciled: owed work stops", reconciled({**clean, "todo": {**todo, "notices": ["destroy"]}}).returncode == 1, reconciled(clean))
+check("reconciled: an unresolved error stops", reconciled({**clean, "errors": ["schedule deletion: timeout"]}).returncode == 1, reconciled(clean))
+check("reconciled: two claims stop", reconciled({**clean, "deletion": {KEY: {"date": z, "claims": 2}}}).returncode == 1, reconciled(clean))
+check("reconciled: a second key in the deletion record stops", reconciled({**clean, "deletion": {KEY: {"date": z, "claims": 1}, KEY[:-1] + "2": {"date": z, "claims": 1}}}).returncode == 1, reconciled(clean))
+
+closed = {"status": "watching", "seen": [], "resetOf": {"id": "abc", "reason": "drill over", "resolved": {}, "waived": {}}}
+r, _ = run({"dynamodb get-item": item(closed, 5), "dynamodb scan": history([sev, sev, des, clean, closed])}, "record", "t", "--status", "watching", "--reset-of", "abc", "--rev", "5")
+check("record: a clean reset at the expected revision passes", r.returncode == 0, r)
+r, _ = run({"dynamodb get-item": item(closed, 5), "dynamodb scan": history([sev, sev, des, clean, closed])}, "record", "t", "--status", "watching", "--reset-of", "abc", "--rev", "6")
+check("record: another revision stops", r.returncode == 1, r)
+r, _ = run({"dynamodb get-item": item({**closed, "halted": "x"}, 5), "dynamodb scan": history([sev, sev, des, clean, {**closed, "halted": "x"}])}, "record", "t", "--status", "watching", "--reset-of", "abc")
+check("record: watching that still carries incident fields stops", r.returncode == 1, r)
+r, _ = run({"dynamodb get-item": item(closed, 5), "dynamodb scan": history([sev, sev, des, clean, closed])}, "record", "t", "--status", "watching", "--reset-of", "other")
+check("record: a reset of another incident stops", r.returncode == 1, r)
+
+RUNID = "1798000000"
+START = [f"RUN={RUNID}", f"APP=drill-{RUNID}", "ACCOUNT=111122223333", "REGION=us-east-1"]
+CREATED = START + [f"KEY={KEY}", f"USER_ARN=arn:aws:iam::111122223333:user/sentinel-drill-{RUNID}", "AKID=AKIAIOSFODNN7EXAMPLE", f"TOPIC=arn:aws:sns:us-east-1:111122223333:sentinel-drill-{RUNID}"]
 with tempfile.TemporaryDirectory() as tmp:
-    good = Path(tmp) / "g"; good.write_text("RUN=1\nKEY=arn:aws:kms:us-east-1:1:key/a-b\n")
-    bad = Path(tmp) / "b"; bad.write_text("RUN=1\nX=$(rm -rf ~)\n")
-    r, _ = run({}, "validate-record", str(good)); check("validate-record: plain lines pass", r.returncode == 0, r)
-    r, _ = run({}, "validate-record", str(bad)); check("validate-record: a line with shell syntax stops", r.returncode == 1, r)
+    def record_file(lines, *args):
+        path = Path(tmp) / "r"; path.write_text("\n".join(lines) + "\n")
+        return run({}, "validate-record", str(path), *args)[0]
+    r = record_file(CREATED, "--phase", "created", "--export")
+    check("validate-record: a complete record passes and exports exactly its values", r.returncode == 0 and r.stdout.splitlines() == [f"{l.partition('=')[0]}='{l.partition('=')[2]}'" for l in CREATED], r)
+    check("validate-record: with no phase named, judged by its furthest name", record_file(CREATED).returncode == 0, r)
+    check("validate-record: a duplicated name stops", record_file(CREATED + [f"APP=drill-{RUNID}"], "--phase", "created").returncode == 1, r)
+    check("validate-record: an unfamiliar name stops", record_file(CREATED + ["PATH=/tmp"], "--phase", "created").returncode == 1, r)
+    check("validate-record: shell syntax in a value stops", record_file(START[:3] + ["REGION=$(rm -rf ~)"], "--phase", "start").returncode == 1, r)
+    check("validate-record: a missing value for the phase stops", record_file(CREATED[:-1], "--phase", "created").returncode == 1, r)
+    check("validate-record: a name from a later phase stops", record_file(CREATED + ["ID=abc123"], "--phase", "created").returncode == 1, r)
+    check("validate-record: a resource from another run stops", record_file(CREATED[:-1] + ["TOPIC=arn:aws:sns:us-east-1:111122223333:sentinel-drill-1797000000"], "--phase", "created").returncode == 1, r)
+    check("validate-record: a resource in another account stops", record_file(CREATED[:4] + [KEY.replace("111122223333", "999922223333").join(["KEY=", ""])] + CREATED[5:], "--phase", "created").returncode == 1, r)
 
 print(f"{total[0] - len(failures)} passed, {len(failures)} failed")
 sys.exit(1 if failures else 0)

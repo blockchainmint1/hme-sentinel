@@ -36,6 +36,10 @@ def problem(text):
         return "the record's body is not an object"
     status = state.get("status")
     if status == "watching":
+        # Watching means no incident. Details of a closed one may sit inside resetOf, nowhere else.
+        stray = sorted(set(state) - {"status", "seen", "resetOf"})
+        if stray:
+            return f"the record says watching but still carries incident fields ({', '.join(stray)})"
         return None
     if status != "stood-down":
         return f"an incident is open (status {status!r}, id {state.get('id')!r}). Disarming does not stop its countdown. Resolve and reset it first"

@@ -97,7 +97,11 @@ export function stateProblem(state) {
   if (!state || typeof state !== 'object') return 'not an object';
   if (!Object.values(STATUS).includes(state.status)) return 'unknown status';
   if (state.seen !== undefined && (!Array.isArray(state.seen) || state.seen.some((s) => typeof s !== 'string'))) return 'bad event history';
-  if (state.status === STATUS.watching) return null;
+  if (state.status === STATUS.watching) {
+    // Watching means no incident: a record that says watching and still carries one is contradictory.
+    const stray = Object.keys(state).filter((k) => !['status', 'seen', 'resetOf'].includes(k));
+    return stray.length ? `watching, but carries incident fields (${stray.join(', ')})` : null;
+  }
   if (typeof state.id !== 'string' || !/^[\w-]{1,64}$/.test(state.id)) return 'bad incident id';
   if (!(time(state.at) < time(state.deadline))) return 'bad or disordered times';
   const lists = [state.keys, state.destroy, state.todo?.disable, state.todo?.users, state.todo?.pause, state.todo?.notices, state.todo?.alerts];
@@ -358,7 +362,7 @@ const SETTING_WRITES = new Set(['PutParameter', 'DeleteParameter', 'DeleteParame
 export function classify(event, config) {
   if (!event || typeof event !== 'object') return { kind: 'ignore', why: 'not an event' };
   if (event.sentinel === 'tick') return { kind: 'tick' };
-  if (event.sentinel === 'reset') return { kind: 'reset', id: event.id, reason: event.reason };
+  if (event.sentinel === 'reset') return { kind: 'reset', request: { id: event.id, reason: event.reason, resolve: event.resolve, waive: event.waive } };
   if (event.sentinel === 'sever') {
     const reason = typeof event.reason === 'string' ? event.reason.slice(0, 200) : '';
     return { kind: 'sever', trigger: { manual: true, wire: 'manual', summary: reason || 'manual' } };
@@ -401,29 +405,83 @@ export function classify(event, config) {
  * history. For an administrator, after checking every key by hand. It touches no key.
  *
  * It needs two separate acts: the all-clear setting must hold the incident id, and the function
- * must be invoked with the same id. It is refused while a countdown is still running or while
- * deletion requests are still being made, so it can never do what an all-clear cannot.
+ * must be invoked with the same id. Beyond that, an ordinary reset closes only an incident with
+ * nothing left open:
+ *   - not while a countdown is running or deletion requests are still being made;
+ *   - every step done: no key still to disable, no login still to deactivate, no pause still to
+ *     set, no notice or alert still to deliver;
+ *   - every key read back from KMS, successfully, and agreeing with the record: a recorded
+ *     deletion date is the date KMS holds, and no other key is pending deletion;
+ *   - no deletion request that was claimed and never confirmed.
+ *
+ * Two things can be closed over, each only by naming it, with a written reason, all recorded:
+ *   - `resolve: { "<key arn>": "pending" | "not-pending" }` for a key whose record and KMS
+ *     disagree, or whose claimed request was never confirmed. The stated outcome must be what
+ *     KMS says at this moment, so a wrong or stale statement is refused.
+ *   - `waive: ["notices" | "alerts"]` for messages that cannot be delivered.
+ * Undone containment (disable, deactivate, pause) and an unreadable key cannot be closed over.
  */
-export async function reset(ports, config, id, reason, now) {
+export async function reset(ports, config, id, reason, now, request = {}) {
   const state = await ports.readState();
   const problem = stateProblem(state);
   if (problem) throw new Error(`sentinel state ${problem}; a reset cannot be recorded against it`);
   if (state.status === STATUS.watching) return { action: 'none', reason: 'nothing to reset' };
+  const refuse = (why, extra = {}) => ({ action: 'none', reason: `reset refused: ${why}`, id: state.id, ...extra });
   if (typeof id !== 'string' || id !== state.id) return { action: 'none', reason: 'reset names a different incident', id: state.id };
-  if ((await ports.readAllClear()) !== state.id) return { action: 'none', reason: 'reset refused: the all-clear setting does not hold this incident id', id: state.id };
+  if ((await ports.readAllClear()) !== state.id) return refuse('the all-clear setting does not hold this incident id');
   const settled = state.status === STATUS.stoodDown
     || (state.status === STATUS.severed && (state.halted || state.expired))
     || (state.status === STATUS.destroying && (state.halted || Object.values(state.deletion).every((d) => d.date)));
-  if (!settled) return { action: 'none', reason: 'reset refused: this incident is still running', id: state.id };
-  // Read every key back, for the record and the alert. A failed read is recorded as such, not guessed.
-  const keys = {};
+  if (!settled) return refuse('this incident is still running');
+
+  const resolve = request.resolve ?? {}, waive = request.waive ?? [];
+  const wellFormed = resolve && typeof resolve === 'object' && !Array.isArray(resolve)
+    && Object.entries(resolve).every(([arn, v]) => state.keys.includes(arn) && (v === 'pending' || v === 'not-pending'))
+    && Array.isArray(waive) && waive.every((w) => w === 'notices' || w === 'alerts') && new Set(waive).size === waive.length;
+  if (!wellFormed) return refuse('resolve or waive is malformed, or names a key outside this incident');
+  const why = String(reason ?? '').trim();
+  if ((Object.keys(resolve).length || waive.length) && why.length < 10) return refuse('closing over an open item needs a written reason');
+
+  const open = [];
+  for (const name of ['disable', 'users', 'pause']) if (state.todo[name].length) open.push(`${name}: ${state.todo[name].join(', ')}`);
+  for (const name of ['notices', 'alerts']) if (state.todo[name].length && !waive.includes(name)) open.push(`${name} undelivered: ${state.todo[name].join(', ')}`);
+  for (const name of waive) if (!state.todo[name].length) open.push(`nothing to waive under ${name}`);
+
+  // Read every key. A failed read is never guessed at and cannot be closed over.
+  const keys = {}, resolved = {};
   for (const arn of state.keys) {
-    try { keys[arn] = ports.keyStatus ? await ports.keyStatus(arn) : { state: 'not read' }; }
-    catch (e) { keys[arn] = { state: `unreadable: ${msg(e)}` }; }
+    let kms;
+    try { kms = await ports.keyStatus(arn); }
+    catch (e) { open.push(`key unreadable ${arn}: ${msg(e)}`); continue; }
+    keys[arn] = kms;
+    const entry = state.status === STATUS.destroying ? state.deletion[arn] : undefined;
+    const recorded = entry?.date && entry.date !== 'pending' ? Date.parse(entry.date) : null;
+    let mismatch = null;
+    if (entry?.date) {
+      if (!kms.pendingDeletion) mismatch = 'recorded as scheduled for deletion, but KMS says it is not';
+      else if (recorded !== null && Math.abs(Date.parse(kms.deletionDate) - recorded) >= 1000) mismatch = 'KMS holds a different deletion date from the record';
+      else if (recorded === null) mismatch = 'the record never received the deletion date';
+    } else if (entry?.claims) mismatch = 'a deletion request was claimed and never confirmed';
+    else if (kms.pendingDeletion) mismatch = 'pending deletion in KMS with no record of it here';
+    const stated = resolve[arn];
+    if (!mismatch) { if (stated) open.push(`nothing to resolve for ${arn}`); continue; }
+    if (!stated) { open.push(`${arn}: ${mismatch}`); continue; }
+    if ((stated === 'pending') !== !!kms.pendingDeletion) { open.push(`${arn}: stated ${stated}, but KMS says ${kms.state}`); continue; }
+    resolved[arn] = { was: mismatch, stated, kms };
   }
-  const closed = { id: state.id, status: state.status, halted: state.halted ?? null, deletion: state.deletion ?? null, unfinished: unfinished(state), keys, reason: String(reason ?? '').slice(0, 200), at: now.toISOString() };
+  if (open.length) return refuse('items are still open', { open });
+
+  const closed = {
+    id: state.id, status: state.status, halted: state.halted ?? null, deletion: state.deletion ?? null, keys,
+    resolved, waived: Object.fromEntries(waive.map((w) => [w, state.todo[w]])), reason: why.slice(0, 200), at: now.toISOString(),
+  };
   await ports.writeState({ status: STATUS.watching, seen: state.seen ?? [], resetOf: closed });
-  await ports.alert(`[${config.app}] incident ${state.id} closed by reset; watching again. Keys were not changed by this`, closed).catch(() => {});
+  // The record is closed. If the closing alert cannot be sent, the caller is told; it is not swallowed.
+  try {
+    await ports.alert(`[${config.app}] incident ${state.id} closed by reset; watching again. Keys were not changed by this`, closed);
+  } catch (e) {
+    return { action: 'reset', id: state.id, keys, incomplete: [`closing alert not delivered: ${msg(e)}`] };
+  }
   return { action: 'reset', id: state.id, keys };
 }
 
@@ -432,7 +490,7 @@ export async function handle(event, ports, config, now) {
   const what = classify(event, config);
   if (what.kind === 'tick') return tick(ports, config, now);
   if (what.kind === 'sever') return sever(ports, config, what.trigger, now);
-  if (what.kind === 'reset') return reset(ports, config, what.id, what.reason, now);
+  if (what.kind === 'reset') return reset(ports, config, what.request.id, what.request.reason, now, what.request);
   if (what.kind === 'report') {
     await ports.alert(`[${config.app}] cutoff setting changed`, { change: what.summary });
     return { action: 'reported', summary: what.summary };

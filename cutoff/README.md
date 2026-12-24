@@ -74,7 +74,7 @@ cd cutoff && npm test
 
 With `--create-only` as a fourth argument it first confirms that the stack and every fixed name it would use are unused, creates a new stack, and never updates one.
 
-The script stops unless it can positively confirm each of these: you are in the account you named; the parameter file is for this app, its keys are in this account and region, and the keys to delete are among the keys to disable; the cutoff is disarmed; no older version's record is left behind; the incident record is either absent or well formed, with a valid revision, and either watching or stood down with nothing owed. It then builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code, checks the installed hash and confirms there is no function URL. It does not arm. A read that fails for any reason other than "does not exist" stops it.
+The script stops unless it can positively confirm each of these: you are in the account you named; the parameter file is for this app, its keys are in this account and region, and the keys to delete are among the keys to disable; the cutoff is disarmed; no older version's record is left behind; the incident record is either absent or well formed, with a valid revision, and either watching with no incident fields left on it or stood down with nothing owed. It then builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code, checks the installed hash and confirms there is no function URL. It does not arm. A read that fails for any reason other than "does not exist" stops it.
 
 The role's permissions are granted in IAM. A key whose policy does not delegate to IAM must also name the role for `kms:DisableKey` and, for keys to destroy, `kms:ScheduleKeyDeletion`.
 
@@ -96,7 +96,23 @@ aws ssm put-parameter --name /sentinel/<app>/all-clear --value <id> --type Strin
 
 The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate, re-enable keys and access keys, cancel any scheduled deletion, then arm again. A stood-down or finished incident needs no reset: the next tripwire starts a new one.
 
-To close an incident and return to watching, check every key by hand, make sure the all-clear setting holds the incident id, then invoke the function with `{"sentinel":"reset","id":"<id>","reason":"..."}`. The reset reads every key's state back into the record and the alert, keeps the record's revision chain, and changes no key. It is refused while a countdown is running or deletion requests are still being made, so it cannot do what an all-clear cannot. Do not delete the record item by hand. Disarm first, because re-enabling a key is itself a tripwire.
+To close an incident and return to watching, check every key by hand, make sure the all-clear setting holds the incident id, then invoke the function with `{"sentinel":"reset","id":"<id>","reason":"..."}`. It changes no key and keeps the record's revision chain.
+
+An ordinary reset closes only an incident with nothing left open:
+
+- no countdown running and no deletion request still being made;
+- every step done: nothing left to disable, deactivate or pause, and no notice or alert undelivered;
+- every key read back from KMS successfully and agreeing with the record;
+- no deletion request that was claimed and never confirmed.
+
+Otherwise it is refused and lists what is open; the record is left alone and retries continue. Two kinds of open item can be closed over, only by naming them, with a written reason of at least ten characters, all of it recorded:
+
+- `"resolve": {"<key arn>": "pending"}` or `"not-pending"`, for a key whose record and KMS disagree or whose claimed request was never confirmed. The stated outcome must be what KMS says at that moment.
+- `"waive": ["notices"]` or `["alerts"]`, for messages that cannot be delivered.
+
+Undone containment and a key that cannot be read cannot be closed over. If the closing alert cannot be sent, the invocation fails so the caller sees it; the record is already closed. A reset is not a way to clear a failed or uncertain incident.
+
+Do not delete the record item by hand. Disarm first, because re-enabling a key is itself a tripwire.
 
 ## Known limits
 

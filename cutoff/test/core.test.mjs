@@ -22,7 +22,7 @@ const auto = { manual: false, wire: 'api-call', summary: 'test' };
 function world(overrides = {}) {
   const w = {
     state: { status: STATUS.watching }, armed: 'armed', allClear: null,
-    disabled: [], deactivated: [], paused: [], scheduled: [], pending: new Map(), alerts: [], notices: [], fail: new Set(), n: 0,
+    disabled: [], deactivated: [], paused: [], scheduled: [], pending: new Map(), alerts: [], notices: [], fail: new Set(), n: 0, kms: {},
   };
   const guard = (label) => { if (w.fail.has(label)) throw new Error(`${label} refused`); };
   w.ports = {
@@ -34,7 +34,7 @@ function world(overrides = {}) {
     disableKey: async (arn) => { guard(`disable:${arn}`); w.disabled.push(arn); },
     deactivateAccessKeys: async (u) => { guard('deactivate'); w.deactivated.push(u); },
     setPause: async (n) => { guard('pause'); w.paused.push(n); },
-    keyStatus: async (arn) => { guard('keyStatus'); return { state: w.pending.has(arn) ? 'PendingDeletion' : 'Disabled', pendingDeletion: w.pending.has(arn), deletionDate: w.pending.get(arn) ?? null }; },
+    keyStatus: async (arn) => { guard('keyStatus'); guard(`status:${arn}`); if (w.kms[arn]) return { state: w.kms[arn].pendingDeletion ? 'PendingDeletion' : 'Disabled', ...w.kms[arn] }; return { state: w.pending.has(arn) ? 'PendingDeletion' : 'Disabled', pendingDeletion: w.pending.has(arn), deletionDate: w.pending.get(arn) ?? null }; },
     scheduleKeyDeletion: async (arn, days) => {
       if (w.pending.has(arn)) throw new Error('KMSInvalidStateException: pending deletion'); // as KMS does
       guard(`schedule:${arn}`); w.scheduled.push([arn, days]); w.pending.set(arn, '2027-01-08T00:15:00.000Z');
@@ -42,7 +42,7 @@ function world(overrides = {}) {
       return w.pending.get(arn);
     },
     alert: async (subject, body) => { guard('alert'); w.alerts.push({ subject, body }); },
-    notify: async (m) => { guard('notify'); w.notices.push(m); },
+    notify: async (m) => { guard('notify'); guard(`notify:${m.type}`); w.notices.push(m); },
     ...overrides,
   };
   return w;
@@ -553,15 +553,111 @@ test('reset: needs the matching all-clear and a settled incident, changes no key
   const r = await handle({ sentinel: 'reset', id: s.id, reason: 'drill over' }, w.ports, config, at(120));
   assert.equal(r.action, 'reset');
   assert.deepEqual([w.disabled.length, w.scheduled.length], before);
+  assert.deepEqual(w.state.resetOf.resolved, {});
   assert.equal(w.state.status, STATUS.watching);
   assert.equal(w.state.resetOf.id, s.id);
   assert.deepEqual(Object.keys(w.state.resetOf.keys), [KEY_A, KEY_B]);
   assert.match(w.alerts.at(-1).subject, /closed by reset/);
   assert.equal((await reset(w.ports, config, s.id, 'x', at(130))).reason, 'nothing to reset');
-  // a destroying incident with a request still owed cannot be reset; once halted it can
-  const d = await sever(w.ports, config, auto, at(200));
-  w.fail.add(`schedule:${KEY_A}`); await tick(w.ports, config, at(1200)); w.allClear = d.id;
-  assert.match((await reset(w.ports, config, d.id, 'x', at(1210))).reason, /still running/);
-  await tick(w.ports, config, at(1260));
-  assert.equal((await reset(w.ports, config, d.id, 'x', at(1270))).action, 'reset');
+});
+
+// A destroying incident whose one request failed, then halted by a late all-clear: a claim with no date.
+async function haltedWithClaim() {
+  const w = world();
+  const d = await sever(w.ports, config, auto, T0);
+  w.fail.add(`schedule:${KEY_A}`); await tick(w.ports, config, at(900));
+  w.allClear = d.id; await tick(w.ports, config, at(960));
+  assert.ok(w.state.halted); assert.equal(w.state.deletion[KEY_A].claims, 1); assert.equal(w.state.deletion[KEY_A].date, null);
+  return { w, id: d.id };
+}
+
+test('reset: a claimed, unconfirmed deletion keeps the incident open until it is resolved by name', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const { w, id } = await haltedWithClaim();
+  const plain = await reset(w.ports, config, id, 'checked', at(1000));
+  assert.match(plain.reason, /still open/); assert.match(plain.open.join(), /claimed and never confirmed/);
+  assert.equal(w.state.status, STATUS.destroying);
+  // the stated outcome must be what KMS says now, and a reason is required
+  assert.match((await reset(w.ports, config, id, 'short', at(1000), { resolve: { [KEY_A]: 'not-pending' } })).reason, /written reason/);
+  assert.match((await reset(w.ports, config, id, 'checked the key by hand in KMS', at(1000), { resolve: { [KEY_A]: 'pending' } })).open.join(), /stated pending, but KMS says/);
+  assert.match((await reset(w.ports, config, id, 'checked the key by hand in KMS', at(1000), { resolve: { 'arn:other': 'pending' } })).reason, /malformed/);
+  assert.match((await reset(w.ports, config, id, 'checked the key by hand in KMS', at(1000), { resolve: { [KEY_A]: 'not-pending', [KEY_B]: 'not-pending' } })).open.join(), /nothing to resolve/);
+  assert.equal(w.state.status, STATUS.destroying, 'every refusal left the record alone');
+  const ok = await handle({ sentinel: 'reset', id, reason: 'checked the key by hand in KMS', resolve: { [KEY_A]: 'not-pending' } }, w.ports, config, at(1010));
+  assert.equal(ok.action, 'reset');
+  assert.equal(w.state.resetOf.resolved[KEY_A].stated, 'not-pending');
+  assert.match(w.state.resetOf.resolved[KEY_A].was, /claimed and never confirmed/);
+  assert.deepEqual(w.scheduled, [], 'the reset requested nothing');
+});
+
+test('reset: a key that cannot be read keeps the incident open, and cannot be closed over', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const w = world();
+  const s = await sever(w.ports, config, auto, T0); w.allClear = s.id; await tick(w.ports, config, at(60));
+  w.fail.add(`status:${KEY_B}`);
+  for (const extra of [{}, { resolve: { [KEY_B]: 'not-pending' } }]) {
+    const r = await reset(w.ports, config, s.id, 'checked the key by hand in KMS', at(120), extra);
+    assert.match(r.open.join(), /key unreadable/);
+  }
+  assert.equal(w.state.status, STATUS.stoodDown);
+});
+
+test('reset: KMS disagreeing with the record keeps the incident open', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const w = world();
+  const d = await sever(w.ports, config, auto, T0);
+  await tick(w.ports, config, at(900)); w.allClear = d.id; await tick(w.ports, config, at(960));
+  assert.ok(w.state.deletion[KEY_A].date);
+  w.kms[KEY_B] = { pendingDeletion: true, deletionDate: '2027-02-01T00:00:00.000Z' }; // a key the record never scheduled
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1000))).open.join(), /no record of it here/);
+  delete w.kms[KEY_B];
+  w.kms[KEY_A] = { pendingDeletion: true, deletionDate: '2027-02-01T00:00:00.000Z' };
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1000))).open.join(), /different deletion date/);
+  w.kms[KEY_A] = { pendingDeletion: false, deletionDate: null };
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1000))).open.join(), /KMS says it is not/);
+  assert.equal(w.state.status, STATUS.destroying);
+});
+
+test('reset: an undelivered notice or alert keeps the incident open unless waived by name with a reason', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const w = world();
+  const d = await sever(w.ports, config, auto, T0);
+  w.fail.add('notify:sentinel.destroy');
+  await tick(w.ports, config, at(900)); w.allClear = d.id; await tick(w.ports, config, at(960));
+  assert.deepEqual(w.state.todo.notices, ['destroy']);
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1000))).open.join(), /notices undelivered: destroy/);
+  await tick(w.ports, config, at(1020));
+  assert.deepEqual(w.state.todo.notices, ['destroy'], 'the refused reset did not stop the retries');
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1030), { waive: ['notices'] })).reason, /written reason/);
+  assert.match((await reset(w.ports, config, d.id, 'the application was told by phone', at(1030), { waive: ['notices', 'alerts'] })).open.join(), /nothing to waive under alerts/);
+  assert.match((await reset(w.ports, config, d.id, 'the application was told by phone', at(1030), { waive: ['disable'] })).reason, /malformed/);
+  const ok = await reset(w.ports, config, d.id, 'the application was told by phone', at(1040), { waive: ['notices'] });
+  assert.equal(ok.action, 'reset');
+  assert.deepEqual(w.state.resetOf.waived, { notices: ['destroy'] });
+});
+
+test('reset: undone containment cannot be closed over', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const w = world();
+  w.fail.add(`disable:${KEY_B}`); w.kms[KEY_B] = { state: 'Enabled', pendingDeletion: false, deletionDate: null };
+  const s = await sever(w.ports, config, auto, T0); await tick(w.ports, config, at(900)); w.allClear = s.id; await tick(w.ports, config, at(960));
+  assert.equal(w.state.status, STATUS.destroying); assert.ok(w.state.deletion[KEY_A].date); assert.deepEqual(w.state.todo.disable, [KEY_B]);
+  const r = await reset(w.ports, config, s.id, 'checked the key by hand in KMS', at(1000), { resolve: { [KEY_B]: 'not-pending' } });
+  assert.match(r.open.join(), /disable: /);
+  assert.equal(w.state.status, STATUS.destroying);
+});
+
+test('reset: a closing alert that fails is reported to the caller, and the handler fails the run', async () => {
+  const w = world();
+  const s = await sever(w.ports, config, auto, T0); w.allClear = s.id; await tick(w.ports, config, at(60));
+  w.fail.add('alert');
+  const r = await handle({ sentinel: 'reset', id: s.id, reason: 'drill over' }, w.ports, config, at(120));
+  assert.equal(r.action, 'reset'); assert.match(r.incomplete[0], /closing alert not delivered/);
+  assert.equal(w.state.status, STATUS.watching);
+});
+
+test('a record that says watching but still carries an incident is refused, not trusted', async () => {
+  const { stateProblem } = await import('../src/core.mjs');
+  assert.equal(stateProblem({ status: 'watching', seen: [], resetOf: { id: 'x', halted: 'old' } }), null);
+  assert.match(stateProblem({ status: 'watching', halted: 'unresolved', todo: { alerts: ['halted'] } }), /carries incident fields/);
 });

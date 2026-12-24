@@ -3,10 +3,11 @@
 with a line starting STOP on anything missing, malformed, unexpected or unreadable.
 None of them changes anything.
 
-  drill.py validate-record FILE
+  drill.py validate-record FILE --phase PHASE [--export]
   drill.py resources STACK_ID
   drill.py metrics APP STACK_ID TOPIC_ARN
-  drill.py record TABLE [--status S] [--id ID]
+  drill.py record TABLE [--status S] [--id ID] [--late-clear] [--rev N] [--reset-of ID]
+  drill.py reconciled TABLE KEY_ARN ID
   drill.py wait-record TABLE --status S --id ID [--timeout 240]
   drill.py wait-key KEY_ARN --state STATE [--timeout 300]
   drill.py check-destroy TABLE KEY_ARN ID
@@ -70,15 +71,74 @@ def summary(rev, state):
     return f"revision {rev}: {json.dumps(keep, sort_keys=True)}"
 
 
-def cmd_validate_record(a):
+# The run record, phase by phase. Each phase adds names; a name is accepted only in this shape.
+ARN = r"arn:aws:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:[A-Za-z0-9:/._-]+"
+PHASES = [
+    ("start", {"RUN": r"[0-9]{9,11}", "APP": r"drill-[0-9]{9,11}", "ACCOUNT": r"[0-9]{12}", "REGION": r"[a-z]{2}(-[a-z]+)+-[0-9]"}),
+    ("created", {"KEY": r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}", "USER_ARN": r"arn:aws:iam::[0-9]{12}:user/sentinel-drill-[0-9]{9,11}",
+                 "AKID": r"[A-Z0-9]{16,128}", "TOPIC": r"arn:aws:sns:[a-z0-9-]+:[0-9]{12}:sentinel-drill-[0-9]{9,11}"}),
+    ("stack", {"STACK_ID": r"arn:aws:cloudformation:[a-z0-9-]+:[0-9]{12}:stack/hme-sentinel-drill-[0-9]{9,11}-cutoff/[0-9a-f-]{36}"}),
+    ("resources", {"STACK_STATUS": r"CREATE_COMPLETE", "TABLE": r"hme-sentinel-drill-[0-9]{9,11}-cutoff-record", "TABLE_ARN": ARN, "TABLE_ID": r"[0-9a-f-]{36}",
+                   "QUEUE_URL": r"https://[a-z0-9.-]+/[0-9]{12}/hme-sentinel-drill-[0-9]{9,11}-cutoff-undelivered", "FUNCTION": r"hme-sentinel-drill-[0-9]{9,11}-cutoff",
+                   "ROLE": r"hme-sentinel-drill-[0-9]{9,11}-cutoff", "LOG_GROUP": r"/aws/lambda/hme-sentinel-drill-[0-9]{9,11}-cutoff"}),
+    ("test2", {"ID": r"[0-9a-f]{6,32}"}),
+    ("test3", {"ID3": r"[0-9a-f]{6,32}"}),
+]
+
+
+def read_run_record(path, phase):
+    """The record's values for a phase, or stop. Unknown names, duplicates, malformed or missing
+    values, a value from another run, or a name the phase has not reached yet all stop."""
+    names = [p for p, _ in PHASES]
+    if phase is None:
+        # No phase named: judge the file against the furthest phase any of its names belongs to.
+        try:
+            present = {line.partition("=")[0] for line in open(path).read().splitlines()}
+        except OSError as e:
+            stop(f"cannot read {path}: {e}")
+        phase = ([p for p, group in PHASES if present & set(group)] or ["start"])[-1]
+    if phase not in names:
+        stop(f"unknown phase {phase}; one of {', '.join(names)}")
+    reached = PHASES[: names.index(phase) + 1]
+    known = {k: v for _, group in PHASES for k, v in group.items()}
+    allowed = {k for _, group in reached for k in group}
     try:
-        lines = open(a.file).read().splitlines()
+        lines = open(path).read().splitlines()
     except OSError as e:
-        stop(f"cannot read {a.file}: {e}")
-    bad = [l for l in lines if not re.fullmatch(r"[A-Z][A-Z0-9_]*=[A-Za-z0-9:/._@+=,-]*", l)]
-    if bad or not lines:
-        stop(f"{a.file} has {len(bad)} line(s) that are not NAME=value with plain characters; do not load it")
-    print(f"{a.file}: {len(lines)} plain NAME=value lines")
+        stop(f"cannot read {path}: {e}")
+    values = {}
+    for line in lines:
+        name, eq, value = line.partition("=")
+        if not eq or name not in known:
+            stop(f"{path}: unfamiliar line {line[:40]!r}; do not load it")
+        if name in values:
+            stop(f"{path}: {name} appears twice; do not load it")
+        if name not in allowed:
+            stop(f"{path}: {name} belongs to a later phase than {phase}; do not load it")
+        if not re.fullmatch(known[name], value):
+            stop(f"{path}: {name} has an unexpected value; do not load it")
+        values[name] = value
+    missing = sorted(allowed - set(values))
+    if missing:
+        stop(f"{path}: missing for phase {phase}: {', '.join(missing)}")
+    run = values["RUN"]
+    for name, value in values.items():
+        if name == "APP" and value != f"drill-{run}":
+            stop(f"{path}: APP is not this run's")
+        if "drill-" in value and f"drill-{run}" not in value:
+            stop(f"{path}: {name} names another run")
+        if name in ("KEY", "USER_ARN", "TOPIC", "STACK_ID", "TABLE_ARN", "QUEUE_URL") and values["ACCOUNT"] not in value:
+            stop(f"{path}: {name} is in another account")
+    return values
+
+
+def cmd_validate_record(a):
+    values = read_run_record(a.file, getattr(a, "phase", None))
+    print(f"{a.file}: {len(values)} values, complete and well formed", file=sys.stderr)
+    if getattr(a, "export", False):
+        # Every value has passed a strict pattern with no quote, space or shell character in it.
+        for name, value in values.items():
+            print(f"{name}='{value}'")
 
 
 def cmd_resources(a):
@@ -115,9 +175,16 @@ def cmd_metrics(a):
     ]
     got = aws("cloudwatch", "get-metric-data", "--metric-data-queries", json.dumps(query),
               "--start-time", start.strftime("%Y-%m-%dT%H:%M:%SZ"), "--end-time", end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if got.get("NextToken"):
+        stop("the metric data did not fit one answer")
     series = {}
     for r in got.get("MetricDataResults", []):
-        series[r["Id"]] = {instant(t): v for t, v in zip(r.get("Timestamps", []), r.get("Values", []))}
+        if r.get("StatusCode") != "Complete":
+            stop(f"metric series {r.get('Id')} is {r.get('StatusCode')}, not Complete")
+        times, values = r.get("Timestamps", []), r.get("Values", [])
+        if len(times) != len(values) or len(set(map(str, times))) != len(times) or r.get("Id") in series:
+            stop(f"metric series {r.get('Id')} is malformed or repeated")
+        series[r["Id"]] = {instant(t): v for t, v in zip(times, values)}
     if set(series) != {"ticks", "work"}:
         stop("one of the two metric series was not returned")
     ticks, work = series["ticks"], series["work"]
@@ -133,28 +200,46 @@ def cmd_metrics(a):
     recent = sorted(ticks)[-3:]
     if any(t not in good for t in recent) or recent[-1] - recent[0] != timedelta(minutes=2):
         stop("the last three minutes are not consecutive healthy ticks")
-    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive")
+    if any(t >= end or t < start for t in ticks):
+        stop("a sample lies outside the window asked for")
+    if end - recent[-1] > timedelta(minutes=2):
+        stop(f"the newest sample is from {recent[-1]:%H:%M}Z; it must be one of the last two finished minutes before {end:%H:%M}Z")
+    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive, newest {recent[-1]:%H:%M}Z")
 
     found = aws("cloudformation", "describe-stack-resources", "--stack-name", a.stack_id)["StackResources"]
-    names = sorted(r["PhysicalResourceId"] for r in found if r["ResourceType"] == "AWS::CloudWatch::Alarm")
-    if len(names) != 4:
-        stop(f"the stack has {len(names)} alarms, not four")
-    alarms = aws("cloudwatch", "describe-alarms", "--alarm-names", *names).get("MetricAlarms", [])
-    if sorted(x["AlarmName"] for x in alarms) != names:
+    function, queue = f"hme-sentinel-{a.app}-cutoff", f"hme-sentinel-{a.app}-cutoff-undelivered"
+    by_logical = {r["LogicalResourceId"]: r.get("PhysicalResourceId") for r in found}
+    if by_logical.get("Function", function) != function or str(by_logical.get("DeliveryFailures", queue)).rsplit("/", 1)[-1] != queue:
+        stop("the stack's function or queue is not the one this app's alarms should watch")
+    # Each alarm, by its place in the template: what it must watch, on which resource, and how it treats silence.
+    expected = {
+        "MissedTickAlarm": ("HMESentinel", "TickCompleted", {"App": a.app}, "breaching"),
+        "UnfinishedWorkAlarm": ("HMESentinel", "UnfinishedWork", {"App": a.app}, "ignore"),
+        "FunctionErrorAlarm": ("AWS/Lambda", "Errors", {"FunctionName": function}, "notBreaching"),
+        "DeliveryFailureAlarm": ("AWS/SQS", "ApproximateNumberOfMessagesVisible", {"QueueName": queue}, "notBreaching"),
+    }
+    in_stack = {r["LogicalResourceId"]: r["PhysicalResourceId"] for r in found if r["ResourceType"] == "AWS::CloudWatch::Alarm"}
+    if set(in_stack) != set(expected) or len(set(in_stack.values())) != 4:
+        stop(f"the stack's alarms are {sorted(in_stack)}, not the four expected")
+    alarms = {x["AlarmName"]: x for x in aws("cloudwatch", "describe-alarms", "--alarm-names", *sorted(in_stack.values())).get("MetricAlarms", [])}
+    if set(alarms) != set(in_stack.values()):
         stop("not every alarm of the stack could be read")
-    for x in alarms:
+    for logical, (namespace, metric, dimensions, missing) in expected.items():
+        x = alarms[in_stack[logical]]
         d = {i["Name"]: i["Value"] for i in x.get("Dimensions", [])}
-        print(f"alarm {x['AlarmName']}: {x['StateValue']} since {x.get('StateUpdatedTimestamp')}, {x['Namespace']}/{x['MetricName']} {d}, missing data: {x.get('TreatMissingData')}")
+        print(f"alarm {logical} ({x['AlarmName']}): {x['StateValue']} since {x.get('StateUpdatedTimestamp')}, {x.get('Namespace')}/{x.get('MetricName')} {d}, missing data: {x.get('TreatMissingData')}")
+        if (x.get("Namespace"), x.get("MetricName"), d) != (namespace, metric, dimensions):
+            stop(f"alarm {logical} does not watch {namespace}/{metric} {dimensions}")
+        if "TreatMissingData" in x and x["TreatMissingData"] != missing:
+            stop(f"alarm {logical} treats missing data as {x['TreatMissingData']}, not {missing}")
         if x["StateValue"] != "OK":
-            stop(f"alarm {x['AlarmName']} is {x['StateValue']}, not OK")
+            stop(f"alarm {logical} is {x['StateValue']}, not OK")
         if x.get("ActionsEnabled") is not True or x.get("AlarmActions") != [a.topic_arn]:
-            stop(f"alarm {x['AlarmName']} does not notify the drill topic, or its actions are off")
-        if x["Namespace"] == "HMESentinel" and d != {"App": a.app}:
-            stop(f"alarm {x['AlarmName']} watches {d}, not this app")
+            stop(f"alarm {logical} does not notify exactly the drill topic, or its actions are off")
         history = aws("cloudwatch", "describe-alarm-history", "--alarm-name", x["AlarmName"], "--history-item-type", "StateUpdate", "--max-items", "10").get("AlarmHistoryItems", [])
         for h in history:
             print(f"    {h.get('Timestamp')}  {h.get('HistorySummary')}")
-    print("alarms: all four OK, enabled, and notifying the drill topic")
+    print("alarms: all four OK, enabled, each watching its own metric and resource, each notifying the drill topic")
 
 
 def check_history(table, rev, body):
@@ -186,7 +271,17 @@ def cmd_record(a):
         stop(f"status is {state['status']}, expected {a.status}")
     if a.id and state.get("id") != a.id:
         stop(f"incident id is {state.get('id')}, expected {a.id}")
+    if a.late_clear and state.get("lateClear") is not True:
+        stop("the record does not say the all-clear came late")
+    if a.rev and rev != a.rev:
+        stop(f"revision is {rev}, expected {a.rev}")
+    if a.reset_of:
+        closed = state.get("resetOf") or {}
+        if closed.get("id") != a.reset_of or set(state) - {"status", "seen", "resetOf"}:
+            stop("the record is not a clean reset of that incident")
+        print(f"reset of {closed.get('id')}: reason {closed.get('reason')!r}, resolved {closed.get('resolved')}, waived {closed.get('waived')}")
     check_history(a.table, rev, body)
+    print(f"REV={rev}")
 
 
 def cmd_wait_record(a):
@@ -248,13 +343,44 @@ def cmd_check_destroy(a):
     print("destroy: key pending deletion, same instant in KMS and in the record, same incident")
 
 
+def cmd_reconciled(a):
+    """Before a reset: this incident, nothing halted, nothing owed, and the key as recorded."""
+    rev, record, body = read_record(a.table)
+    print(summary(rev, record))
+    if record is None or record.get("id") != a.id or record["status"] != "destroying":
+        stop("the record is not this incident in destroying")
+    if record.get("halted"):
+        stop(f"the incident is halted: {record['halted']}")
+    todo = record.get("todo")
+    names = ("disable", "users", "pause", "notices", "alerts")
+    if not isinstance(todo, dict) or any(not isinstance(todo.get(n), list) for n in names):
+        stop("the record's work lists are malformed")
+    owed = {n: todo[n] for n in names if todo[n]}
+    if owed:
+        stop(f"work is still owed: {owed}")
+    if record.get("errors"):
+        stop(f"the record carries unresolved errors: {record['errors']}")
+    deletion = record.get("deletion") or {}
+    if set(deletion) != {a.key_arn}:
+        stop("the deletion record is not exactly the drill key")
+    entry = deletion[a.key_arn]
+    state, date = key_state(a.key_arn)
+    if state != "PendingDeletion" or not entry.get("date") or entry.get("claims") != 1:
+        stop(f"key is {state}; record has date {entry.get('date')} and claims {entry.get('claims')}")
+    if abs((instant(date) - instant(entry["date"])).total_seconds()) >= 1:
+        stop("the recorded deletion date is not the one KMS holds")
+    check_history(a.table, rev, body)
+    print(f"reconciled: nothing halted, nothing owed, one claim, key pending deletion on the recorded date\nREV={rev}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("validate-record"); s.add_argument("file"); s.set_defaults(run=cmd_validate_record)
+    s = sub.add_parser("validate-record"); s.add_argument("file"); s.add_argument("--phase"); s.add_argument("--export", action="store_true"); s.set_defaults(run=cmd_validate_record)
     s = sub.add_parser("resources"); s.add_argument("stack_id"); s.set_defaults(run=cmd_resources)
     s = sub.add_parser("metrics"); s.add_argument("app"); s.add_argument("stack_id"); s.add_argument("topic_arn"); s.set_defaults(run=cmd_metrics)
-    s = sub.add_parser("record"); s.add_argument("table"); s.add_argument("--status"); s.add_argument("--id"); s.set_defaults(run=cmd_record)
+    s = sub.add_parser("record"); s.add_argument("table"); s.add_argument("--status"); s.add_argument("--id"); s.add_argument("--late-clear", action="store_true"); s.add_argument("--rev", type=int); s.add_argument("--reset-of"); s.set_defaults(run=cmd_record)
+    s = sub.add_parser("reconciled"); s.add_argument("table"); s.add_argument("key_arn"); s.add_argument("id"); s.set_defaults(run=cmd_reconciled)
     s = sub.add_parser("wait-record"); s.add_argument("table"); s.add_argument("--status", required=True); s.add_argument("--id", required=True); s.add_argument("--timeout", type=int, default=240); s.set_defaults(run=cmd_wait_record)
     s = sub.add_parser("wait-key"); s.add_argument("key_arn"); s.add_argument("--state", required=True); s.add_argument("--timeout", type=int, default=300); s.set_defaults(run=cmd_wait_key)
     s = sub.add_parser("check-destroy"); s.add_argument("table"); s.add_argument("key_arn"); s.add_argument("id"); s.set_defaults(run=cmd_check_destroy)

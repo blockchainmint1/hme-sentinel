@@ -27,8 +27,8 @@ Parameters:
   PauseParameterName:
     Type: String
     Default: ''
-    AllowedPattern: '^(/[A-Za-z0-9_.\-/]+)?$'
-    Description: Optional SSM parameter set to "stop" on a tripwire. Must start with a slash.
+    AllowedPattern: '^(/(?!sentinel/)[A-Za-z0-9_.\-/]+)?$'
+    Description: Optional SSM parameter set to "stop" on a tripwire. Must start with a slash, and must not be one of the cutoff's own settings under /sentinel/.
   AlarmNames:
     Type: String
     Default: ''
@@ -196,6 +196,8 @@ Resources:
   # Events that EventBridge could not deliver to the function land here, and an alarm says so.
   DeliveryFailures:
     Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       QueueName: !Sub 'hme-sentinel-${AppName}-cutoff-undelivered'
       MessageRetentionPeriod: 1209600
@@ -340,7 +342,10 @@ Resources:
         detail:
           eventSource: [dynamodb.amazonaws.com]
           eventName: [DeleteTable, UpdateTable, UpdateContinuousBackups, PutResourcePolicy, DeleteResourcePolicy]
-          requestParameters: { tableName: [!Ref StateTable] }
+          # Table calls name the table; resource-policy calls name its ARN.
+          $or:
+            - requestParameters: { tableName: [!Ref StateTable, !GetAtt StateTable.Arn] }
+            - requestParameters: { resourceArn: [!GetAtt StateTable.Arn] }
       Targets:
         - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
@@ -471,7 +476,8 @@ Resources:
       EvaluationPeriods: 1
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
+      # With no data the alarm keeps its state: only an explicit zero from a finished tick clears it.
+      TreatMissingData: ignore
       AlarmActions: [!Ref AlertTopicArn]
       OKActions: [!Ref AlertTopicArn]
 

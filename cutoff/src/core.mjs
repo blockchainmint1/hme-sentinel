@@ -84,6 +84,7 @@ export function configFromEnv(env) {
   });
 }
 
+class ClaimRefused extends Error { constructor(cause) { super('claim refused'); this.cause = cause; } }
 const MAX_SEEN = 40;
 const LATE_CLEAR = 'all-clear arrived after deletion began';
 const msg = (e) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
@@ -130,7 +131,7 @@ function alertText(kind, state, config) {
     return [`[${config.app}] all-clear accepted for ${id}; nothing was scheduled for deletion; ${tail}`, { ...body, leftUndone: undone }];
   }
   if (kind === 'expired') return [`[${config.app}] window passed for ${id}; nothing is marked for deletion; keys remain disabled`, body];
-  if (kind === 'halted') return [`[${config.app}] HALTED ${id}: ${state.halted}. Nothing will be deleted. Needs an administrator`, body];
+  if (kind === 'halted') return [`[${config.app}] HALTED ${id}: ${state.halted}. No new deletion will be requested. Check every key by hand`, { ...body, deletion: state.deletion ?? null }];
   if (kind === 'late-clear') return [`[${config.app}] all-clear for ${id} came after deletion began: NOT stood down. Cancel each pending deletion by hand`, { ...body, deletion: state.deletion }];
   if (kind === 'destroy') return [`[${config.app}] DESTROY ${id}: ${Object.keys(state.deletion).length} key(s) pending deletion`, { ...body, deletion: state.deletion, eraseAfter: state.eraseAfter }];
   return [`[${config.app}] ${kind} ${id}`, body];
@@ -169,9 +170,18 @@ async function work(ports, config, state, persist = true) {
         // A new request only if nothing has halted the incident and the key is still marked for it today.
         if (state.halted) continue;
         if (!configMatches(state, config)) { state.halted = 'configuration changed since the cut'; t.alerts.push('halted'); changed = true; continue; }
-        d.date = (await ports.scheduleKeyDeletion(arn, config.deletionDays)) ?? 'pending';
+        // Claim the attempt in the record first. The store refuses the claim if anything else has
+        // written since this run read the record (a halt, a reset, another run's claim), and then
+        // no request is made. A claim with no date afterwards means "possibly in flight": the next
+        // run asks KMS before it claims again.
+        d.claims = (d.claims ?? 0) + 1;
+        try { await ports.writeState(state); } catch (e) { throw new ClaimRefused(e); }
         changed = true;
-      } catch (e) { errors.push(`schedule deletion ${arn}: ${msg(e)}`); }
+        d.date = (await ports.scheduleKeyDeletion(arn, config.deletionDays)) ?? 'pending';
+      } catch (e) {
+        if (e instanceof ClaimRefused) throw e.cause;
+        errors.push(`schedule deletion ${arn}: ${msg(e)}`);
+      }
     }
     if (Object.values(state.deletion).every((d) => d.date)) {
       if (!state.announced) { state.announced = true; t.notices.push('destroy'); t.alerts.push('destroy'); changed = true; }
@@ -260,7 +270,7 @@ export async function sever(ports, config, trigger, now) {
 export async function tick(ports, config, now) {
   const state = await ports.readState();
   const problem = stateProblem(state);
-  if (problem) throw new Error(`sentinel state ${problem}; nothing will be deleted until an administrator repairs it`);
+  if (problem) throw new Error(`sentinel state ${problem}; no deletion will be requested until an administrator repairs it`);
   const save = async (changed) => { if (changed) await ports.writeState(state); };
   if (state.status === STATUS.watching) return { action: 'none', reason: state.status };
   if (state.status === STATUS.stoodDown) {
@@ -348,6 +358,7 @@ const SETTING_WRITES = new Set(['PutParameter', 'DeleteParameter', 'DeleteParame
 export function classify(event, config) {
   if (!event || typeof event !== 'object') return { kind: 'ignore', why: 'not an event' };
   if (event.sentinel === 'tick') return { kind: 'tick' };
+  if (event.sentinel === 'reset') return { kind: 'reset', id: event.id, reason: event.reason };
   if (event.sentinel === 'sever') {
     const reason = typeof event.reason === 'string' ? event.reason.slice(0, 200) : '';
     return { kind: 'sever', trigger: { manual: true, wire: 'manual', summary: reason || 'manual' } };
@@ -385,11 +396,43 @@ export function classify(event, config) {
   return { kind: 'ignore', why: 'unrecognised event' };
 }
 
+/**
+ * Close an incident and return to watching, keeping the record's revision chain and the event
+ * history. For an administrator, after checking every key by hand. It touches no key.
+ *
+ * It needs two separate acts: the all-clear setting must hold the incident id, and the function
+ * must be invoked with the same id. It is refused while a countdown is still running or while
+ * deletion requests are still being made, so it can never do what an all-clear cannot.
+ */
+export async function reset(ports, config, id, reason, now) {
+  const state = await ports.readState();
+  const problem = stateProblem(state);
+  if (problem) throw new Error(`sentinel state ${problem}; a reset cannot be recorded against it`);
+  if (state.status === STATUS.watching) return { action: 'none', reason: 'nothing to reset' };
+  if (typeof id !== 'string' || id !== state.id) return { action: 'none', reason: 'reset names a different incident', id: state.id };
+  if ((await ports.readAllClear()) !== state.id) return { action: 'none', reason: 'reset refused: the all-clear setting does not hold this incident id', id: state.id };
+  const settled = state.status === STATUS.stoodDown
+    || (state.status === STATUS.severed && (state.halted || state.expired))
+    || (state.status === STATUS.destroying && (state.halted || Object.values(state.deletion).every((d) => d.date)));
+  if (!settled) return { action: 'none', reason: 'reset refused: this incident is still running', id: state.id };
+  // Read every key back, for the record and the alert. A failed read is recorded as such, not guessed.
+  const keys = {};
+  for (const arn of state.keys) {
+    try { keys[arn] = ports.keyStatus ? await ports.keyStatus(arn) : { state: 'not read' }; }
+    catch (e) { keys[arn] = { state: `unreadable: ${msg(e)}` }; }
+  }
+  const closed = { id: state.id, status: state.status, halted: state.halted ?? null, deletion: state.deletion ?? null, unfinished: unfinished(state), keys, reason: String(reason ?? '').slice(0, 200), at: now.toISOString() };
+  await ports.writeState({ status: STATUS.watching, seen: state.seen ?? [], resetOf: closed });
+  await ports.alert(`[${config.app}] incident ${state.id} closed by reset; watching again. Keys were not changed by this`, closed).catch(() => {});
+  return { action: 'reset', id: state.id, keys };
+}
+
 /** One invocation, start to finish. */
 export async function handle(event, ports, config, now) {
   const what = classify(event, config);
   if (what.kind === 'tick') return tick(ports, config, now);
   if (what.kind === 'sever') return sever(ports, config, what.trigger, now);
+  if (what.kind === 'reset') return reset(ports, config, what.id, what.reason, now);
   if (what.kind === 'report') {
     await ports.alert(`[${config.app}] cutoff setting changed`, { change: what.summary });
     return { action: 'reported', summary: what.summary };

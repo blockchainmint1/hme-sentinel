@@ -10,11 +10,11 @@ One function, started only by tripwire rules and a one-minute tick, in the accou
 
 **Tier two, destroy.** Each minute it checks the deadline. If the all-clear setting holds the exact cutoff id, it stands down and leaves the keys disabled. Otherwise, at the deadline, it schedules deletion of the keys marked for destruction and publishes a notice for the application.
 
-**Nothing is done once and forgotten.** Every step of an incident is recorded as work owed. Each tick retries what is unfinished, without moving the deadline, and the function fails its run while anything is owed, which holds the function-error alarm in alarm.
+**Nothing is done once and forgotten.** Every step of an incident is recorded as work owed. Each tick retries what is unfinished, without moving the deadline, and reports how much is owed as a metric. An alarm outside the function stays on until a finished tick reports nothing owed. A tripwire or manual sever that cannot finish fails its run, so its caller sees it.
 
-**Deletion is one-way in the record too.** The set of keys that may be deleted is fixed when the incident starts. That deletion has begun is recorded before the first request is made, each key's actual deletion date is read back from KMS, and from that point the incident can never read as stood down. An all-clear that arrives after that stops any request not yet made, and is answered with an alert listing every key and its date.
+**Deletion is one-way in the record too.** The set of keys that may be deleted is fixed when the incident starts. That deletion has begun is recorded before the first request is made. Every single request, first try or retry, is claimed in the record first, and the record refuses the claim if anything else has written since; a refused claim means no request. A claim without a date is treated as possibly in flight, and KMS is asked before another is made. Each key's actual deletion date is read back from KMS, and from that point the incident can never read as stood down. An all-clear that arrives after that stops any request not yet made, and is answered with an alert listing every key and its date.
 
-**It halts when it is unsure.** A stored record it cannot read or that fails its checks, or a configuration that changed during an incident, stops everything destructive. The configuration is checked again before every single deletion request. Keys are still disabled; nothing is deleted until an administrator steps in.
+**It halts when it is unsure.** A stored record it cannot read or that fails its checks, or a configuration that changed during an incident, stops everything destructive. The configuration is checked again before every single deletion request. Keys are still disabled, and no new deletion is requested until an administrator steps in. A request already sent may still have succeeded, so every key must be checked by hand.
 
 After a stand-down or a finished destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded. The same event delivered twice is not a new incident.
 
@@ -31,6 +31,8 @@ It has no permission to enable a key, cancel a deletion, write the all-clear or 
 | GuardDuty | A finding at or above the chosen severity (set to 0 to turn off where the account also runs unrelated workloads) |
 | Alarm | A named CloudWatch alarm enters ALARM |
 | Manual | An administrator invokes the function with `{"sentinel":"sever","reason":"..."}` |
+
+The function also accepts `{"sentinel":"reset","id":"<incident id>","reason":"..."}`, described under *During a cutoff*.
 
 Writes to the `armed` and `all-clear` settings are reported by alert and never cut. A CloudTrail record missing its service, operation, event id or caller, and events of any other shape, are ignored. The cutoff recognises its own actions by its exact role in the keys' account. Automatic tripwires cut only while the armed setting is exactly `armed`; otherwise they alert and do nothing. A manual sever always cuts.
 
@@ -52,7 +54,7 @@ One item in a DynamoDB table, `hme-sentinel-<app>-cutoff-record`. The function r
 | Alarm | Fires when |
 |---|---|
 | Missed tick | No tick has completed for three minutes |
-| Unfinished work | An incident owes a step, or is halted and needs an administrator |
+| Unfinished work | An incident owes a step, or is halted and needs an administrator. With no data it keeps its state: only a finished tick reporting zero clears it |
 | Undelivered event | EventBridge could not deliver an event to the function |
 | Function error | A run failed: a tripwire could not finish, or a tick could not read or save the record |
 
@@ -70,7 +72,9 @@ cd cutoff && npm test
 ./install/install.sh <app> <parameters.json> <account-id>
 ```
 
-The script stops unless it can positively confirm each of these: you are in the account you named; the parameter file is for this app, its keys are in this account and region, and the keys to delete are among the keys to disable; the cutoff is disarmed; no incident is open. It then builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code, checks the installed hash and confirms there is no function URL. It does not arm. A read that fails for any reason other than "does not exist" stops it.
+With `--create-only` as a fourth argument it first confirms that the stack and every fixed name it would use are unused, creates a new stack, and never updates one.
+
+The script stops unless it can positively confirm each of these: you are in the account you named; the parameter file is for this app, its keys are in this account and region, and the keys to delete are among the keys to disable; the cutoff is disarmed; no older version's record is left behind; the incident record is either absent or well formed, with a valid revision, and either watching or stood down with nothing owed. It then builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code, checks the installed hash and confirms there is no function URL. It does not arm. A read that fails for any reason other than "does not exist" stops it.
 
 The role's permissions are granted in IAM. A key whose policy does not delegate to IAM must also name the role for `kms:DisableKey` and, for keys to destroy, `kms:ScheduleKeyDeletion`.
 
@@ -90,7 +94,9 @@ Give the all-clear, using the id from the alert:
 aws ssm put-parameter --name /sentinel/<app>/all-clear --value <id> --type String --overwrite
 ```
 
-The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate, re-enable keys and access keys, cancel any scheduled deletion, then arm again. A stood-down or finished incident needs no reset: the next tripwire starts a new one. A halted incident is cleared by an administrator deleting the record item. Disarm first, because re-enabling a key is itself a tripwire.
+The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate, re-enable keys and access keys, cancel any scheduled deletion, then arm again. A stood-down or finished incident needs no reset: the next tripwire starts a new one.
+
+To close an incident and return to watching, check every key by hand, make sure the all-clear setting holds the incident id, then invoke the function with `{"sentinel":"reset","id":"<id>","reason":"..."}`. The reset reads every key's state back into the record and the alert, keeps the record's revision chain, and changes no key. It is refused while a countdown is running or deletion requests are still being made, so it cannot do what an all-clear cannot. Do not delete the record item by hand. Disarm first, because re-enabling a key is itself a tripwire.
 
 ## Known limits
 

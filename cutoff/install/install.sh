@@ -2,13 +2,17 @@
 # Install or update one HME Sentinel cutoff. Run by an administrator, in the account
 # that holds the keys. It never arms the cutoff: that is a separate, deliberate step.
 #
-#   ./install.sh <app-name> <parameters.json> <12-digit-account-id>
+#   ./install.sh <app-name> <parameters.json> <12-digit-account-id> [--create-only]
+#
+# With --create-only it refuses to touch anything that already exists: it confirms that the
+# stack and every fixed name it would use are free, creates a new stack, and never updates one.
 #
 # parameters.json is a CloudFormation parameter file for template.yaml. The account id
 # is the account you mean to install into; the script stops if you are signed in elsewhere.
 # Every check below stops on anything it cannot confirm. Nothing is assumed from a failed read.
 set -euo pipefail
-app="${1:?app name}"; params="${2:?parameter file}"; want_account="${3:?expected account id}"
+app="${1:?app name}"; params="${2:?parameter file}"; want_account="${3:?expected account id}"; mode="${4:-}"
+[ -z "$mode" ] || [ "$mode" = "--create-only" ] || { echo "STOP: the only option is --create-only" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 stack="hme-sentinel-${app}-cutoff"
 zip="$(mktemp -d)/cutoff.zip"
@@ -53,16 +57,15 @@ PY
 echo "== armed check"
 armed_now="$(read_setting "/sentinel/${app}/armed")" || stop "cannot confirm the cutoff is disarmed"
 [ "$armed_now" != "armed" ] || stop "/sentinel/${app}/armed is 'armed'. Changing the cutoff is itself a tripwire. Disarm first."
-read_record() {
-  local out
-  if out="$(aws dynamodb get-item --table-name "$1" --key '{"pk":{"S":"state"}}' --consistent-read --query 'Item.body.S' --output text 2>&1)"; then
-    [ "$out" = "None" ] && out=missing; printf '%s' "$out"; return 0
-  fi
-  case "$out" in *ResourceNotFoundException*) printf 'missing'; return 0;; esac
-  echo "could not read the record in $1: $out" >&2; return 1
-}
-state_now="$(read_record "${stack}-record")" || stop "cannot read the cutoff's incident record"
-case "$state_now" in missing|*'"status":"watching"'*|*'"status":"stood-down"'*) ;; *) stop "an incident is open (state: ${state_now:0:120}). Disarming does not stop its countdown. Resolve it first.";; esac
+# An older version kept the record in a setting. One left behind may hold an open incident.
+legacy="$(read_setting "/sentinel/${app}/state")" || stop "cannot check for an older version's record"
+[ "$legacy" = "missing" ] || stop "an older version's record exists at /sentinel/${app}/state. Check and reconcile that incident by hand, then remove the setting."
+# The whole item is read and judged by record_check.py. Only a positive "table does not exist" counts as absent.
+if record_out="$(aws dynamodb get-item --table-name "${stack}-record" --key '{"pk":{"S":"state"}}' --consistent-read --output json 2>&1)"; then
+  printf '%s' "$record_out" | python3 "$here/record_check.py" || stop "the incident record does not allow an install"
+else
+  case "$record_out" in *ResourceNotFoundException*) echo "record: no table yet";; *) stop "cannot read the cutoff's incident record: $record_out";; esac
+fi
 
 echo "== build"
 python3 "$here/build.py" "$zip" | tee "$zip.txt"
@@ -71,11 +74,34 @@ pinned="$(tr -d '[:space:]' < "$here/CODE-SHA256")"
 [ "$built" = "$pinned" ] || stop "built code $built is not the pinned release $pinned"
 
 echo "== stack $stack"
-# Passed as Key=Value pairs, which every AWS CLI version accepts; values may hold commas and spaces.
-mapfile -d '' overrides < <(python3 -c 'import json,sys
+if [ "$mode" = "--create-only" ]; then
+  # Succeeds only when AWS positively reports the thing does not exist. Found, or any other answer, stops.
+  absent() { # absent <what> <not-found pattern> <command...>
+    local what="$1" pattern="$2" out; shift 2
+    if out="$("$@" 2>&1)"; then stop "$what already exists. Nothing was created."; fi
+    case "$out" in *$pattern*) echo "free: $what";; *) stop "cannot confirm $what is unused: $out";; esac
+  }
+  absent "stack $stack" "does not exist" aws cloudformation describe-stacks --stack-name "$stack"
+  absent "table ${stack}-record" "ResourceNotFoundException" aws dynamodb describe-table --table-name "${stack}-record"
+  absent "queue ${stack}-undelivered" "NonExistentQueue" aws sqs get-queue-url --queue-name "${stack}-undelivered"
+  absent "function $stack" "ResourceNotFoundException" aws lambda get-function --function-name "$stack"
+  absent "role $stack" "NoSuchEntity" aws iam get-role --role-name "$stack"
+  groups="$(aws logs describe-log-groups --log-group-name-prefix "/aws/lambda/$stack" --query 'length(logGroups)' --output text)" || stop "cannot check the log group name"
+  [ "$groups" = "0" ] || stop "log group /aws/lambda/$stack already exists. Nothing was created."
+  settings="$(aws ssm get-parameters-by-path --path "/sentinel/${app}" --query 'length(Parameters)' --output text)" || stop "cannot check the settings path"
+  [ "$settings" = "0" ] || stop "settings already exist under /sentinel/${app}. Nothing was created."
+  echo "free: log group and settings path"
+  stack_id="$(aws cloudformation create-stack --stack-name "$stack" --template-body "file://$here/template.yaml" \
+    --capabilities CAPABILITY_NAMED_IAM --parameters "file://$params" --query StackId --output text)" || stop "the stack was not created"
+  echo "STACK_ID=$stack_id"
+  aws cloudformation wait stack-create-complete --stack-name "$stack_id" || stop "stack creation did not complete. Stack id: $stack_id. Reconcile what it created before any clean-up."
+else
+  # Passed as Key=Value pairs, which every AWS CLI version accepts; values may hold commas and spaces.
+  mapfile -d '' overrides < <(python3 -c 'import json,sys
 for p in json.load(open(sys.argv[1])): sys.stdout.write(p["ParameterKey"] + "=" + p["ParameterValue"] + "\0")' "$params")
-aws cloudformation deploy --stack-name "$stack" --template-file "$here/template.yaml" \
-  --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "${overrides[@]}" --no-fail-on-empty-changeset
+  aws cloudformation deploy --stack-name "$stack" --template-file "$here/template.yaml" \
+    --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "${overrides[@]}" --no-fail-on-empty-changeset
+fi
 
 echo "== code"
 aws lambda update-function-code --function-name "$stack" --zip-file "fileb://$zip" --output json --query '{CodeSha256:CodeSha256}'

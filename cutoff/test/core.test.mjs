@@ -155,7 +155,7 @@ test('at the deadline only keys marked destroy are scheduled for deletion, and t
   assert.equal(r.incomplete, undefined);
   assert.deepEqual(w.scheduled, [[KEY_A, 7]]);
   assert.equal(w.state.status, STATUS.destroying);
-  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z', claims: 1 } });
   assert.equal(w.state.eraseAfter, '2027-01-02T00:15:00.000Z');
   assert.deepEqual(w.notices.at(-1), { type: 'sentinel.destroy', app: 'demo', id: s.id, at: '2027-01-01T00:15:00.000Z', eraseAfter: '2027-01-02T00:15:00.000Z' });
   assert.match(w.alerts.at(-1).subject, /DESTROY/);
@@ -218,7 +218,7 @@ test('a deletion that KMS accepted but that was never recorded is found again, n
   assert.deepEqual(r.incomplete, [`schedule deletion ${KEY_A}`]);
   w.fail.clear();
   await tick(w.ports, config, at(960));
-  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z', claims: 1 } });
   assert.equal(w.scheduled.length, 1);
 });
 
@@ -232,7 +232,7 @@ test('once deletion has begun an all-clear never reads as stood down; it stops w
   const r = await tick(w.ports, both, at(960));
   assert.equal(w.state.status, STATUS.destroying);
   assert.match(w.alerts.at(-1).subject, /NOT stood down/);
-  assert.deepEqual(w.alerts.at(-1).body.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' }, [KEY_B]: { date: null } });
+  assert.deepEqual(w.alerts.at(-1).body.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z', claims: 1 }, [KEY_B]: { date: null, claims: 1 } });
   await tick(w.ports, both, at(1020));
   assert.deepEqual(w.scheduled, [[KEY_A, 7]], 'the second key is not requested after the late all-clear');
   assert.ok(r.incomplete.some((u) => u.startsWith('halted')));
@@ -294,7 +294,7 @@ test('unreadable or invalid state: containment still happens, the record is not 
   // a record with a bad deadline is refused the same way, and a tick will not act on it
   w.state.deadline = 'soon';
   await assert.rejects(sever(w.ports, config, auto, at(50)), /bad or disordered times/);
-  await assert.rejects(tick(w.ports, config, at(2000)), /nothing will be deleted/);
+  await assert.rejects(tick(w.ports, config, at(2000)), /no deletion will be requested/);
   assert.deepEqual(w.scheduled, []);
   assert.equal(first.id, saved.id);
 });
@@ -443,7 +443,7 @@ test('a halted incident still reads back from KMS a deletion whose reply was los
   w.fail.clear(); w.allClear = s.id;
   await tick(w.ports, config, at(960));
   assert.equal(w.state.status, STATUS.destroying);
-  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z', claims: 1 } });
   assert.equal(w.scheduled.length, 1, 'read back, not requested again');
   assert.equal(w.state.halted, undefined, 'nothing left for the late all-clear to stop');
 });
@@ -520,4 +520,48 @@ test('two runs racing on one incident: the slower one fails and changes nothing'
   assert.deepEqual(w2.scheduled, [], 'the stale run requested nothing');
   assert.deepEqual(w1.scheduled, [[KEY_A, 7]]);
   assert.equal(store.item.value.status, STATUS.destroying);
+});
+
+test('each deletion attempt is claimed in the record first; a refused claim means no request', async () => {
+  const { versionedState } = await import('../src/core.mjs');
+  const store = memoryStore();
+  const w1 = world(), w2 = world();
+  Object.assign(w1.ports, versionedState(store)); Object.assign(w2.ports, versionedState(store));
+  const s = await sever(w1.ports, config, auto, T0);
+  w1.fail.add(`schedule:${KEY_A}`);
+  await tick(w1.ports, config, at(900));
+  assert.deepEqual(store.item.value.deletion, { [KEY_A]: { date: null, claims: 1 } }, 'claimed, request failed, no date');
+  // a slower retry reads the record; meanwhile another run records a late all-clear halt
+  const lateRead = w2.ports.readAllClear;
+  w2.ports.readAllClear = async () => { const seen = await lateRead(); w1.allClear = s.id; await tick(w1.ports, config, at(960)); return seen; };
+  await assert.rejects(tick(w2.ports, config, at(960)), /changed since it was read/);
+  assert.deepEqual(w2.scheduled, [], 'the losing run made no request');
+  assert.ok(store.item.value.halted);
+});
+
+test('reset: needs the matching all-clear and a settled incident, changes no key, keeps the history', async () => {
+  const { reset } = await import('../src/core.mjs');
+  const w = world();
+  const s = await sever(w.ports, config, auto, T0);
+  assert.match((await reset(w.ports, config, s.id, 'x', at(10))).reason, /all-clear setting does not hold/);
+  w.allClear = s.id;
+  assert.match((await reset(w.ports, config, s.id, 'x', at(10))).reason, /still running/, 'a reset cannot stand in for an all-clear');
+  assert.match((await reset(w.ports, config, 'other', 'x', at(10))).reason, /different incident/);
+  await tick(w.ports, config, at(60));
+  assert.equal(w.state.status, STATUS.stoodDown);
+  const before = [w.disabled.length, w.scheduled.length];
+  const r = await handle({ sentinel: 'reset', id: s.id, reason: 'drill over' }, w.ports, config, at(120));
+  assert.equal(r.action, 'reset');
+  assert.deepEqual([w.disabled.length, w.scheduled.length], before);
+  assert.equal(w.state.status, STATUS.watching);
+  assert.equal(w.state.resetOf.id, s.id);
+  assert.deepEqual(Object.keys(w.state.resetOf.keys), [KEY_A, KEY_B]);
+  assert.match(w.alerts.at(-1).subject, /closed by reset/);
+  assert.equal((await reset(w.ports, config, s.id, 'x', at(130))).reason, 'nothing to reset');
+  // a destroying incident with a request still owed cannot be reset; once halted it can
+  const d = await sever(w.ports, config, auto, at(200));
+  w.fail.add(`schedule:${KEY_A}`); await tick(w.ports, config, at(1200)); w.allClear = d.id;
+  assert.match((await reset(w.ports, config, d.id, 'x', at(1210))).reason, /still running/);
+  await tick(w.ports, config, at(1260));
+  assert.equal((await reset(w.ports, config, d.id, 'x', at(1270))).action, 'reset');
 });

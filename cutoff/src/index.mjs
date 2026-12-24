@@ -21,10 +21,12 @@ export async function handler(event) {
     // One line per finished tick, read by CloudWatch as two metrics. An alarm outside this function
     // fires if TickCompleted stops arriving, and another while UnfinishedWork is above zero. A tick
     // that owes work is therefore a normal run, not a failed one; every later tick tries again.
-    console.log(JSON.stringify({
+    // Written straight to standard output as one bare JSON line: console.log may add a prefix,
+    // and a prefixed line is not read as a metric.
+    process.stdout.write(`${JSON.stringify({
       _aws: { Timestamp: Date.now(), CloudWatchMetrics: [{ Namespace: 'HMESentinel', Dimensions: [['App']], Metrics: [{ Name: 'TickCompleted', Unit: 'Count' }, { Name: 'UnfinishedWork', Unit: 'Count' }] }] },
       App: config.app, TickCompleted: 1, UnfinishedWork: result.incomplete ? result.incomplete.length : 0,
-    }));
+    })}\n`);
     return result;
   }
   // A tripwire or manual sever that could not finish is a failed run, so its caller sees it.

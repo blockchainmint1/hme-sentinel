@@ -17,7 +17,7 @@ function deployment(): Record<string, any> {
 
 test('the example policy loads and carries its caps', () => {
   const config = loadConfig(policy(), deployment());
-  assert.deepEqual(config.operations['usdc-payout']!.caps, { perItem: 10_000_000_000n, hourCount: 15, hourAmount: 10_000_000_000n, dayCount: 50, dayAmount: 24_000_000_000n });
+  assert.deepEqual(config.operations['usdc-payout']!.caps, { perItem: 10_000_000_000n, hourCount: 12, hourAmount: 10_000_000_000n, dayCount: 40, dayAmount: 24_000_000_000n });
   assert.deepEqual(Object.entries(config.operations).filter(([, row]) => row.status === 'enabled').map(([name]) => name), ['usdc-payout', 'txc-gas-topup']);
   assert.deepEqual(Object.entries(config.operations).filter(([, row]) => row.status === 'never').map(([name]) => name), ['refill', 'issuer-change', 'policy-change']);
   assert.equal(config.payout.approvalAboveUnits, 2_000_000_000n);

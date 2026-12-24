@@ -14,9 +14,9 @@
       "status": "enabled",
       "caps": {
         "perItem": "10000000000",
-        "hourCount": 15,
+        "hourCount": 12,
         "hourAmount": "10000000000",
-        "dayCount": 50,
+        "dayCount": 40,
         "dayAmount": "24000000000"
       }
     },

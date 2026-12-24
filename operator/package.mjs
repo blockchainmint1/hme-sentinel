@@ -1,7 +1,9 @@
 // Reproducible review/owner bundle. Local preparation only; no AWS or network.
-//   node package.mjs /tmp/<fresh-directory> [policy.json] [deployment.json]
-// Both default to the examples. A deployment passes its own two reviewed files; the
-// bundle then carries them as function/policy.json and deployment.json.
+//   Release:  node package.mjs /tmp/<fresh-directory> <policy.json> <deployment.json> <approved.json>
+//   Example:  node package.mjs /tmp/<fresh-directory> --example
+// A release names all three files. approved.json holds the SHA-256 of the policy and the
+// deployment file as approved outside this repository; a mismatch stops the build.
+// An example build is marked, and the owner entry points refuse to run from it.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -12,8 +14,21 @@ import { loadDeployment } from './lib/deployment.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..'), runtime = path.join(root, 'signer');
 const destination = process.argv[2];
-const policyFile = path.resolve(process.argv[3] ?? path.join(runtime, 'config/example.policy.json'));
-const deploymentFile = path.resolve(process.argv[4] ?? path.join(here, 'example.deployment.json'));
+const example = process.argv[3] === '--example';
+if (!example && process.argv.length !== 6) throw new Error('Release: <dest> <policy.json> <deployment.json> <approved.json>. Example: <dest> --example');
+if (example && process.argv.length !== 4) throw new Error('--example takes no files');
+const policyFile = example ? path.join(runtime, 'config/example.policy.json') : path.resolve(process.argv[3]);
+const deploymentFile = example ? path.join(here, 'example.deployment.json') : path.resolve(process.argv[4]);
+const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const examples = [path.join(runtime, 'config/example.policy.json'), path.join(here, 'example.deployment.json')].map(sha);
+let release = null;
+if (!example) {
+  const approved = JSON.parse(fs.readFileSync(path.resolve(process.argv[5]), 'utf8'));
+  release = { policySha256: sha(policyFile), deploymentSha256: sha(deploymentFile) };
+  if (examples.includes(release.policySha256) || examples.includes(release.deploymentSha256)) throw new Error('STOP: an example file was named for a release build');
+  if (approved?.policySha256 !== release.policySha256) throw new Error('STOP: the policy file is not the approved one');
+  if (approved?.deploymentSha256 !== release.deploymentSha256) throw new Error('STOP: the deployment file is not the approved one');
+}
 loadDeployment(deploymentFile);
 if (!destination || !path.resolve(destination).startsWith('/tmp/') || fs.existsSync(destination)) throw new Error('Use a fresh /tmp package directory');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -41,6 +56,8 @@ for (const name of operatorFiles) fs.copyFileSync(path.join(here, name), path.jo
 copyTree(path.join(here, 'lib'), path.join(destination, 'source/operator/lib'));
 for (const name of operatorFiles) fs.copyFileSync(path.join(here, name), path.join(destination, 'source/operator', name));
 fs.copyFileSync(deploymentFile, path.join(destination, 'deployment.json'));
+if (example) fs.writeFileSync(path.join(destination, 'EXAMPLE-BUILD.txt'), 'Built from the example policy and deployment files. Not a release. staging.sh and production.sh refuse to run from this folder.\n');
+else fs.writeFileSync(path.join(destination, 'RELEASE.json'), JSON.stringify(release, null, 2) + '\n');
 fs.writeFileSync(path.join(destination, 'COMMIT.txt'), `${git(root, 'rev-parse', 'HEAD')}\n`);
 
 function run(label, command, args) {
@@ -70,4 +87,5 @@ for (const name of listing(destination)) {
 }
 const entries = listing(destination);
 fs.writeFileSync(path.join(destination, 'SHA256SUMS'), entries.map(name => `${createHash('sha256').update(fs.readFileSync(path.join(destination, name))).digest('hex')}  ${name}`).join('\n') + '\n');
+console.log(example ? 'EXAMPLE BUILD, not for release.' : `Release build. policy ${release.policySha256} deployment ${release.deploymentSha256}`);
 console.log(`Operator package created: ${entries.length} files plus SHA256SUMS. No AWS execution, network, signing or key material.`);

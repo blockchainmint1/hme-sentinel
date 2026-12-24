@@ -1,6 +1,6 @@
 // Builds the review bundle. Local only: no AWS call, no network, no key.
-//   node package.ts /tmp/<fresh-directory> [policy.json]
-// The policy defaults to the example. A deployment passes its own reviewed policy file.
+//   node package.ts /tmp/<fresh-directory> <policy.json>
+// The policy file is always named: there is no default, so an example cannot be bundled by omission.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -9,7 +9,8 @@ import { build } from 'esbuild';
 
 const here = import.meta.dirname;
 const destination = process.argv[2];
-const policyFile = path.resolve(process.argv[3] ?? path.join(import.meta.dirname, 'config/example.policy.json'));
+if (!process.argv[3]) throw new Error('Name the policy file to bundle');
+const policyFile = path.resolve(process.argv[3]);
 if (!destination || !path.resolve(destination).startsWith('/tmp/') || fs.existsSync(destination)) throw new Error('Use a fresh /tmp directory');
 // The bundle must be exactly a saved commit of this folder.
 const git = (...args: string[]) => execFileSync('git', args, { cwd: here, encoding: 'utf8' }).trim();

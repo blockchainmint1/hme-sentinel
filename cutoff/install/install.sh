@@ -53,7 +53,15 @@ PY
 echo "== armed check"
 armed_now="$(read_setting "/sentinel/${app}/armed")" || stop "cannot confirm the cutoff is disarmed"
 [ "$armed_now" != "armed" ] || stop "/sentinel/${app}/armed is 'armed'. Changing the cutoff is itself a tripwire. Disarm first."
-state_now="$(read_setting "/sentinel/${app}/state")" || stop "cannot read the cutoff's state"
+read_record() {
+  local out
+  if out="$(aws dynamodb get-item --table-name "$1" --key '{"pk":{"S":"state"}}' --consistent-read --query 'Item.body.S' --output text 2>&1)"; then
+    [ "$out" = "None" ] && out=missing; printf '%s' "$out"; return 0
+  fi
+  case "$out" in *ResourceNotFoundException*) printf 'missing'; return 0;; esac
+  echo "could not read the record in $1: $out" >&2; return 1
+}
+state_now="$(read_record "${stack}-record")" || stop "cannot read the cutoff's incident record"
 case "$state_now" in missing|*'"status":"watching"'*|*'"status":"stood-down"'*) ;; *) stop "an incident is open (state: ${state_now:0:120}). Disarming does not stop its countdown. Resolve it first.";; esac
 
 echo "== build"

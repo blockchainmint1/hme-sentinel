@@ -314,7 +314,30 @@ export async function tick(ports, config, now) {
   return result('none', state, { reason: state.halted ? 'halted' : 'window passed' });
 }
 
-const TRAIL_SOURCES = new Set(['kms.amazonaws.com', 'iam.amazonaws.com', 'ssm.amazonaws.com', 'lambda.amazonaws.com', 'events.amazonaws.com']);
+/**
+ * The incident record as a versioned store. `store.get()` returns `{ rev, value }` or null;
+ * `store.put(value, expectedRev, newRev)` must fail unless the stored revision is still
+ * `expectedRev` (0 meaning "no record yet"). A write based on a stale read is therefore
+ * refused by the store itself, whatever else is running.
+ */
+export function versionedState(store) {
+  let rev = null; // revision of the last successful read or write in this run
+  return {
+    async readState() {
+      rev = null; // a failed read must not leave an old revision to write against
+      const found = await store.get();
+      rev = found ? found.rev : 0;
+      return found ? found.value : { status: STATUS.watching };
+    },
+    async writeState(state) {
+      if (rev === null) throw new Error('sentinel state: no successful read to write against');
+      await store.put(state, rev, rev + 1);
+      rev += 1;
+    },
+  };
+}
+
+const TRAIL_SOURCES = new Set(['kms.amazonaws.com', 'iam.amazonaws.com', 'ssm.amazonaws.com', 'lambda.amazonaws.com', 'events.amazonaws.com', 'dynamodb.amazonaws.com', 'monitoring.amazonaws.com']);
 const SETTING_WRITES = new Set(['PutParameter', 'DeleteParameter', 'DeleteParameters']);
 
 /**

@@ -4,13 +4,16 @@ import { KMSClient, DescribeKeyCommand, DisableKeyCommand, ScheduleKeyDeletionCo
 import { IAMClient, ListAccessKeysCommand, UpdateAccessKeyCommand } from '@aws-sdk/client-iam';
 import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
+import { DynamoDBClient, GetItemCommand, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
+import { versionedState } from './core.mjs';
 import { randomBytes } from 'node:crypto';
 
-export function awsPorts({ app, alertTopicArn, notifyTopicArn }) {
+export function awsPorts({ app, alertTopicArn, notifyTopicArn, stateTable }) {
   const kms = new KMSClient({});
   const iam = new IAMClient({});
   const ssm = new SSMClient({});
   const sns = new SNSClient({});
+  const ddb = new DynamoDBClient({});
   const base = `/sentinel/${app}`;
 
   const getParam = async (name) => {
@@ -26,15 +29,29 @@ export function awsPorts({ app, alertTopicArn, notifyTopicArn }) {
   return {
     newId: () => randomBytes(6).toString('hex'),
 
-    async readState() {
-      const raw = await getParam(`${base}/state`);
-      if (raw === null) return { status: 'watching' };
-      return JSON.parse(raw); // unreadable state must fail the run, not read as "watching"; core.mjs validates the rest
-    },
-    async writeState(state) {
-      // One writer (the function runs one at a time). Parameter Store keeps every earlier version as history.
-      await ssm.send(new PutParameterCommand({ Name: `${base}/state`, Value: JSON.stringify(state), Type: 'String', Tier: 'Intelligent-Tiering', Overwrite: true }));
-    },
+    // The record is one item, replaced only if its revision is still the one that was read.
+    // Each replacement also adds a history item that is never overwritten.
+    ...versionedState({
+      async get() {
+        const r = await ddb.send(new GetItemCommand({ TableName: stateTable, Key: { pk: { S: 'state' } }, ConsistentRead: true }));
+        if (!r.Item) return null;
+        const rev = Number(r.Item.rev?.N);
+        if (!Number.isInteger(rev) || rev < 1) throw new Error('sentinel state has no valid revision');
+        return { rev, value: JSON.parse(r.Item.body?.S ?? '') }; // unreadable state fails the run; core.mjs validates the rest
+      },
+      async put(value, expectedRev, newRev) {
+        const body = { S: JSON.stringify(value) }, at = { S: new Date().toISOString() };
+        await ddb.send(new TransactWriteItemsCommand({ TransactItems: [
+          { Put: {
+            TableName: stateTable, Item: { pk: { S: 'state' }, rev: { N: String(newRev) }, body, at },
+            ...(expectedRev === 0
+              ? { ConditionExpression: 'attribute_not_exists(pk)' }
+              : { ConditionExpression: 'rev = :r', ExpressionAttributeValues: { ':r': { N: String(expectedRev) } } }),
+          } },
+          { Put: { TableName: stateTable, Item: { pk: { S: `history#${String(newRev).padStart(10, '0')}#${at.S}` }, rev: { N: String(newRev) }, body, at }, ConditionExpression: 'attribute_not_exists(pk)' } },
+        ] }));
+      },
+    }),
     // Anything but the exact word "armed" counts as disarmed, including a missing setting.
     readArmed: async () => (await getParam(`${base}/armed`)) ?? 'missing',
     readAllClear: async () => (await getParam(`${base}/all-clear`))?.trim() ?? null,

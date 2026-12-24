@@ -92,7 +92,7 @@ cat > ~/sentinel-$APP.json <<EOF
   { "ParameterKey": "GuardDutyMinSeverity", "ParameterValue": "0" }
 ]
 EOF
-./install/install.sh "$APP" ~/sentinel-$APP.json "$ACCOUNT"; STACK_ID=$(aws cloudformation describe-stacks --stack-name "hme-sentinel-$APP-cutoff" --query 'Stacks[0].StackId' --output text) && echo "STACK_ID=$STACK_ID" >> "$REC"; cat "$REC"
+./install/install.sh "$APP" ~/sentinel-$APP.json "$ACCOUNT"; STACK_ID=$(aws cloudformation describe-stacks --stack-name "hme-sentinel-$APP-cutoff" --query 'Stacks[0].StackId' --output text) && TABLE="hme-sentinel-$APP-cutoff-record" && printf 'STACK_ID=%s\nTABLE=%s\n' "$STACK_ID" "$TABLE" >> "$REC"; cat "$REC"
 ```
 
 Expected: `Installed. Not armed by this script.`, an armed setting of `missing`, `function URL: none`, and a `CodeSha256` equal to both `install/CODE-SHA256` and the hash named in the clearance. The stack id is recorded even if the install failed part-way, so clean-up can remove what was created.
@@ -108,7 +108,7 @@ Confirm, reading Effect, Action and Resource of every statement:
 - `kms:DisableKey`, `kms:DescribeKey` and `kms:ScheduleKeyDeletion` name only the one throwaway key.
 - There is no `kms:EnableKey`, `kms:CancelKeyDeletion`, `kms:Decrypt`, `kms:Sign` or `kms:*`.
 - The IAM actions name only the throwaway user.
-- `ssm:PutParameter` names only `/sentinel/$APP/state`.
+- `dynamodb:GetItem` and `dynamodb:PutItem` name only this stack's record table. There is no `ssm:PutParameter` unless a pause setting was configured (the drill has none).
 - `cutoff` is the only inline policy and nothing is attached.
 
 ```bash
@@ -116,6 +116,16 @@ aws kms get-key-policy --key-id "$KEY" --policy-name default --query Policy --ou
 ```
 
 Expected: the default key policy, no grants, and a function policy that lets only `events.amazonaws.com` invoke, each statement tied to one of this stack's rules. Beyond that, anyone in the account whose own permissions include `lambda:InvokeFunction` can invoke it; for the drill that must be you alone.
+
+## Test 0: ticks arrive, and the outside alarms are quiet
+
+Wait five minutes after the install, then:
+
+```bash
+aws cloudwatch get-metric-statistics --namespace HMESentinel --metric-name TickCompleted --dimensions Name=App,Value="$APP" --start-time "$(date -u -d '-5 minutes' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" --period 60 --statistics Sum --query 'length(Datapoints)' --output text; aws cloudwatch describe-alarms --alarm-name-prefix "hme-sentinel-$APP-cutoff" --query 'MetricAlarms[].[AlarmName,StateValue]' --output text
+```
+
+Expected: at least three data points, and all four alarms `OK` (the missed-tick alarm may have fired once during the install and then cleared). If there are no data points, the function's metric lines are not being read as metrics: stop and record that.
 
 ## Test 1: a tripwire is detected and, disarmed, only alerts
 
@@ -134,10 +144,10 @@ aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,Attribut
 Expected: the same event id, at the time you ran the command. (Event history can lag by up to 15 minutes.) Installing can produce other DISARMED emails; only the one that matches counts.
 
 ```bash
-aws kms describe-key --key-id "$KEY" --query KeyMetadata.KeyState --output text; aws ssm get-parameter --name "/sentinel/$APP/state" --query Parameter.Value --output text
+aws kms describe-key --key-id "$KEY" --query KeyMetadata.KeyState --output text; aws dynamodb get-item --table-name "$TABLE" --key '{"pk":{"S":"state"}}' --consistent-read --query Item.body.S --output text
 ```
 
-Expected: `Enabled`, and `ParameterNotFound` for the state: nothing was cut and no incident exists.
+Expected: `Enabled`, and `None` for the record: nothing was cut and no incident exists.
 
 ## Test 2: manual sever, timely all-clear
 
@@ -154,7 +164,7 @@ ID=THE-ID; aws ssm put-parameter --name "/sentinel/$APP/all-clear" --value "$ID"
 ```
 
 ```bash
-for i in $(seq 1 12); do S=$(aws ssm get-parameter --name "/sentinel/$APP/state" --query Parameter.Value --output text); case "$S" in *'"status":"stood-down"'*) echo "stood down"; break;; esac; sleep 15; done; echo "$S"
+for i in $(seq 1 12); do S=$(aws dynamodb get-item --table-name "$TABLE" --key '{"pk":{"S":"state"}}' --consistent-read --query Item.body.S --output text); case "$S" in *'"status":"stood-down"'*) echo "stood down"; break;; esac; sleep 15; done; echo "$S"
 ```
 
 Expected within three minutes: `stood down`, the state carrying your id, and an "all-clear accepted" email. Then wait until five minutes after the deadline and check:
@@ -182,10 +192,10 @@ aws lambda invoke --function-name "hme-sentinel-$APP-cutoff" --cli-binary-format
 Expected: `"action":"severed"` with a **different** id, and no `FunctionError`. Do nothing.
 
 ```bash
-for i in $(seq 1 20); do K=$(aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate]' --output text); case "$K" in PendingDeletion*) break;; esac; sleep 15; done; echo "$K"; aws ssm get-parameter --name "/sentinel/$APP/state" --query Parameter.Value --output text
+for i in $(seq 1 20); do K=$(aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate]' --output text); case "$K" in PendingDeletion*) break;; esac; sleep 15; done; echo "$K"; aws dynamodb get-item --table-name "$TABLE" --key '{"pk":{"S":"state"}}' --consistent-read --query Item.body.S --output text; aws dynamodb scan --table-name "$TABLE" --select COUNT --query Count --output text
 ```
 
-Expected within five minutes: `PendingDeletion` with a date seven days out; a state of `destroying` whose `deletion` entry holds that same date; and a DESTROY email listing the key and the date. Now write the all-clear for this id, too late:
+Expected within five minutes: `PendingDeletion` with a date seven days out; a record of `destroying` whose `deletion` entry holds that same date; a count well above one, since every write also leaves a history item; and a DESTROY email listing the key and the date. Now write the all-clear for this id, too late:
 
 ```bash
 ID3=THE-NEW-ID; aws ssm put-parameter --name "/sentinel/$APP/all-clear" --value "$ID3" --type String --overwrite
@@ -210,7 +220,7 @@ K=$(aws iam list-access-keys --user-name "sentinel-$APP" --query 'AccessKeyMetad
 ```
 
 ```bash
-aws sns delete-topic --topic-arn "$TOPIC"; for p in state all-clear; do aws ssm delete-parameter --name "/sentinel/$APP/$p"; done
+aws sns delete-topic --topic-arn "$TOPIC"; aws ssm delete-parameter --name "/sentinel/$APP/all-clear"
 ```
 
 If the user command printed nothing, the user holds a credential this run did not create: stop and look before deleting anything. The `armed` setting was never created; leave it alone.
@@ -221,7 +231,7 @@ aws kms describe-key --key-id "$KEY" --query 'KeyMetadata.[KeyState,DeletionDate
 
 Expected: `PendingDeletion`; the key removes itself. If the drill stopped early and the key is `Enabled` or `Disabled`, schedule it yourself: `aws kms schedule-key-deletion --key-id "$KEY" --pending-window-in-days 7`.
 
-The log group `/aws/lambda/hme-sentinel-$APP-cutoff` is kept on purpose, as the drill's record; confirm it is still there. Keep the record, the emails and the outputs private.
+The log group `/aws/lambda/hme-sentinel-$APP-cutoff` and the record table `$TABLE` are kept on purpose, as the drill's record; confirm both are still there. When the table's contents have been copied out, remove it: `aws dynamodb update-table --table-name "$TABLE" --no-deletion-protection-enabled` then `aws dynamodb delete-table --table-name "$TABLE"`. Keep the record, the emails and the outputs private.
 
 ## If install fails
 

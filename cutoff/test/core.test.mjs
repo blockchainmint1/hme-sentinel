@@ -474,3 +474,50 @@ test('the record is saved before a message is sent: a failed save sends nothing'
   await tick(w.ports, config, at(960));
   assert.equal(w.notices.filter((n) => n.type === 'sentinel.destroy').length, 1);
 });
+
+// A store with the conditional-write behaviour the real one must have.
+function memoryStore() {
+  const m = { item: null, history: [] };
+  m.get = async () => (m.item ? structuredClone(m.item) : null);
+  m.put = async (value, expectedRev, newRev) => {
+    if ((m.item?.rev ?? 0) !== expectedRev) throw new Error('ConditionalCheckFailed: the record changed since it was read');
+    m.item = { rev: newRev, value: structuredClone(value) }; m.history.push(structuredClone(m.item));
+  };
+  return m;
+}
+
+test('versioned record: a write based on a stale read is refused, and every write is kept as history', async () => {
+  const { versionedState } = await import('../src/core.mjs');
+  const store = memoryStore();
+  const a = versionedState(store), b = versionedState(store);
+  assert.deepEqual(await a.readState(), { status: STATUS.watching });
+  await b.readState();
+  await a.writeState({ status: 'severed', id: 'from-a' });
+  await assert.rejects(b.writeState({ status: 'severed', id: 'from-b' }), /changed since it was read/);
+  assert.equal(store.item.value.id, 'from-a');
+  await a.writeState({ status: 'severed', id: 'from-a', more: 1 }); // the same run may write again
+  assert.deepEqual(store.history.map((h) => h.rev), [1, 2]);
+  // a failed read leaves nothing to write against
+  const broken = versionedState({ get: async () => { throw new Error('unavailable'); }, put: store.put });
+  await assert.rejects(broken.readState(), /unavailable/);
+  await assert.rejects(broken.writeState({ status: 'watching' }), /no successful read/);
+});
+
+test('two runs racing on one incident: the slower one fails and changes nothing', async () => {
+  const { versionedState } = await import('../src/core.mjs');
+  const store = memoryStore();
+  const w1 = world(), w2 = world();
+  Object.assign(w1.ports, versionedState(store)); Object.assign(w2.ports, versionedState(store));
+  await sever(w1.ports, config, auto, T0);
+  // run 2 reads at the deadline, then run 1 completes the same tick first
+  const lateRead = w2.ports.readState;
+  let release; const gate = new Promise((r) => { release = r; });
+  w2.ports.readState = async () => { const s = await lateRead(); await gate; return s; };
+  const slow = tick(w2.ports, config, at(900));
+  await tick(w1.ports, config, at(900));
+  release();
+  await assert.rejects(slow, /changed since it was read/);
+  assert.deepEqual(w2.scheduled, [], 'the stale run requested nothing');
+  assert.deepEqual(w1.scheduled, [[KEY_A, 7]]);
+  assert.equal(store.item.value.status, STATUS.destroying);
+});

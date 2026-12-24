@@ -116,10 +116,10 @@ Resources:
                 Effect: Allow
                 Action: ssm:GetParameter
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sentinel/${AppName}/*'
-              - Sid: WriteOwnStateOnly
+              - Sid: ReadAndAppendOwnRecordOnly
                 Effect: Allow
-                Action: ssm:PutParameter
-                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sentinel/${AppName}/state'
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt StateTable.Arn
               - !If
                 - HasPause
                 - Sid: SetPause
@@ -172,11 +172,46 @@ Resources:
           SENTINEL_ERASE_DELAY_SECONDS: !Ref EraseDelaySeconds
           SENTINEL_SELF_ROLE_NAME: !Sub 'hme-sentinel-${AppName}-cutoff'
           SENTINEL_ALERT_TOPIC_ARN: !Ref AlertTopicArn
+          SENTINEL_STATE_TABLE: !Ref StateTable
           SENTINEL_NOTIFY_TOPIC_ARN: !Ref NotifyTopicArn
       Code:
         # Placeholder. install.sh replaces it with the reviewed bundle and checks its hash.
         ZipFile: |
           exports.handler = async () => { throw new Error('HME Sentinel cutoff code is not installed'); };
+
+  # The incident record. One item, replaced only when its revision is still the one read, plus
+  # a history item per write. Kept if the stack is deleted.
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'hme-sentinel-${AppName}-cutoff-record'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: pk, AttributeType: S }]
+      KeySchema: [{ AttributeName: pk, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      DeletionProtectionEnabled: true
+
+  # Events that EventBridge could not deliver to the function land here, and an alarm says so.
+  DeliveryFailures:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'hme-sentinel-${AppName}-cutoff-undelivered'
+      MessageRetentionPeriod: 1209600
+  DeliveryFailuresPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DeliveryFailures]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeliveryFailures.Arn
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' }
 
   TickRule:
     Type: AWS::Events::Rule
@@ -184,7 +219,7 @@ Resources:
       Description: Checks once a minute whether a sever has reached its deadline.
       ScheduleExpression: rate(1 minute)
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn, Input: '{"sentinel":"tick"}' }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, Input: '{"sentinel":"tick"}', DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   ForeignKeyUseRule:
     Type: AWS::Events::Rule
@@ -201,7 +236,7 @@ Resources:
           resources: { ARN: !Ref KeyArns }
           userIdentity: { arn: [{ anything-but: !Ref AllowedKeyUserArns }] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   KeyRuleChangeRule:
     Type: AWS::Events::Rule
@@ -215,7 +250,7 @@ Resources:
           eventName: [PutKeyPolicy, CreateGrant, RetireGrant, RevokeGrant, EnableKey, DisableKey, ScheduleKeyDeletion, CancelKeyDeletion, ImportKeyMaterial, DeleteImportedKeyMaterial, ReplicateKey, UpdatePrimaryRegion, EnableKeyRotation, DisableKeyRotation, RotateKeyOnDemand, UpdateKeyDescription]
           resources: { ARN: !Ref KeyArns }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   CallerChangeRule:
     Type: AWS::Events::Rule
@@ -230,7 +265,7 @@ Resources:
           eventName: [CreateAccessKey, UpdateAccessKey, DeleteAccessKey, PutUserPolicy, DeleteUserPolicy, AttachUserPolicy, DetachUserPolicy, AddUserToGroup, RemoveUserFromGroup, CreateLoginProfile, UpdateLoginProfile, PutUserPermissionsBoundary, DeleteUserPermissionsBoundary, UploadSSHPublicKey, CreateServiceSpecificCredential]
           requestParameters: { userName: [!Ref CallerUserName] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   SettingChangeRule:
     Type: AWS::Events::Rule
@@ -246,7 +281,7 @@ Resources:
             - requestParameters: { name: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
             - requestParameters: { names: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   FunctionTamperRule:
     Type: AWS::Events::Rule
@@ -263,7 +298,7 @@ Resources:
               - !Sub 'hme-sentinel-${AppName}-cutoff'
               - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:hme-sentinel-${AppName}-cutoff'
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   RuleTamperRule:
     Type: AWS::Events::Rule
@@ -279,7 +314,7 @@ Resources:
             - requestParameters: { name: [{ prefix: !Sub '${AWS::StackName}-' }] }
             - requestParameters: { rule: [{ prefix: !Sub '${AWS::StackName}-' }] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   RoleTamperRule:
     Type: AWS::Events::Rule
@@ -293,7 +328,37 @@ Resources:
           eventName: [PutRolePolicy, DeleteRolePolicy, AttachRolePolicy, DetachRolePolicy, UpdateAssumeRolePolicy, DeleteRole, PutRolePermissionsBoundary]
           requestParameters: { roleName: [!Sub 'hme-sentinel-${AppName}-cutoff'] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
+
+  RecordTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: The incident record's table was deleted, altered or had its backups changed.
+      EventPattern:
+        source: [aws.dynamodb]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [dynamodb.amazonaws.com]
+          eventName: [DeleteTable, UpdateTable, UpdateContinuousBackups, PutResourcePolicy, DeleteResourcePolicy]
+          requestParameters: { tableName: [!Ref StateTable] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
+
+  AlarmTamperRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: One of the cutoff's own alarms was deleted, silenced, rewritten or forced to a state.
+      EventPattern:
+        source: [aws.monitoring]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [monitoring.amazonaws.com]
+          eventName: [DeleteAlarms, DisableAlarmActions, PutMetricAlarm, SetAlarmState]
+          $or:
+            - requestParameters: { alarmNames: [!Ref FunctionErrorAlarm, !Ref MissedTickAlarm, !Ref UnfinishedWorkAlarm, !Ref DeliveryFailureAlarm] }
+            - requestParameters: { alarmName: [!Ref FunctionErrorAlarm, !Ref MissedTickAlarm, !Ref UnfinishedWorkAlarm, !Ref DeliveryFailureAlarm] }
+      Targets:
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   GuardDutyRule:
     Type: AWS::Events::Rule
@@ -306,7 +371,7 @@ Resources:
         detail:
           severity: [{ numeric: ['>=', !Ref GuardDutyMinSeverity] }]
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   AlarmRule:
     Type: AWS::Events::Rule
@@ -320,7 +385,7 @@ Resources:
           alarmName: !Split [',', !Ref AlarmNames]
           state: { value: [ALARM] }
       Targets:
-        - { Id: cutoff, Arn: !GetAtt Function.Arn }
+        - { Id: cutoff, Arn: !GetAtt Function.Arn, DeadLetterConfig: { Arn: !GetAtt DeliveryFailures.Arn } }
 
   TickPermission:
     Type: AWS::Lambda::Permission
@@ -347,6 +412,12 @@ Resources:
   RoleTamperPermission:
     Type: AWS::Lambda::Permission
     Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt RoleTamperRule.Arn }
+  RecordTamperPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt RecordTamperRule.Arn }
+  AlarmTamperPermission:
+    Type: AWS::Lambda::Permission
+    Properties: { FunctionName: !Ref Function, Action: lambda:InvokeFunction, Principal: events.amazonaws.com, SourceArn: !GetAtt AlarmTamperRule.Arn }
   GuardDutyPermission:
     Type: AWS::Lambda::Permission
     Condition: HasGuardDuty
@@ -359,7 +430,7 @@ Resources:
   FunctionErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: The cutoff function failed, or an incident has unfinished work. Every tick retries; this stays in alarm until nothing is owed.
+      AlarmDescription: A run of the cutoff function failed. A tripwire could not finish, or a tick could not read or save the record.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{ Name: FunctionName, Value: !Ref Function }]
@@ -371,6 +442,56 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertTopicArn]
 
+  # The three alarms below watch the function from outside it.
+  MissedTickAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No tick has completed for three minutes. The cutoff is not checking deadlines; an open incident will not move on.
+      Namespace: HMESentinel
+      MetricName: TickCompleted
+      Dimensions: [{ Name: App, Value: !Ref AppName }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopicArn]
+      OKActions: [!Ref AlertTopicArn]
+
+  UnfinishedWorkAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: An incident has work still owed, or is halted and needs an administrator. Stays in alarm until nothing is owed.
+      Namespace: HMESentinel
+      MetricName: UnfinishedWork
+      Dimensions: [{ Name: App, Value: !Ref AppName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopicArn]
+      OKActions: [!Ref AlertTopicArn]
+
+  DeliveryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EventBridge could not deliver an event to the cutoff. The event is held in the undelivered queue; a tripwire may have been missed.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DeliveryFailures.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopicArn]
+
 Outputs:
+  RecordTable: { Value: !Ref StateTable }
+  UndeliveredQueue: { Value: !Ref DeliveryFailures }
   FunctionName: { Value: !Ref Function }
   RoleArn: { Value: !GetAtt Role.Arn }

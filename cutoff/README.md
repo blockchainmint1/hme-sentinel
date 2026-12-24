@@ -18,7 +18,7 @@ One function, started only by tripwire rules and a one-minute tick, in the accou
 
 After a stand-down or a finished destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded. The same event delivered twice is not a new incident.
 
-It has no permission to enable a key, cancel a deletion, write the all-clear or the armed setting, decrypt, or sign. Two of its permissions are not one-way in IAM and are used one way only by the code: it may write its own state setting and the pause setting, and IAM's access-key permission cannot be limited to deactivating.
+It has no permission to enable a key, cancel a deletion, write the all-clear or the armed setting, decrypt, or sign. Two of its permissions are not one-way in IAM and are used one way only by the code: it may write its own record and the pause setting, and IAM's access-key permission cannot be limited to deactivating.
 
 ## Tripwires
 
@@ -36,13 +36,27 @@ Writes to the `armed` and `all-clear` settings are reported by alert and never c
 
 ## Settings
 
-All under `/sentinel/<app>/` in SSM Parameter Store. The function reads them; only an administrator writes `armed` and `all-clear`.
+Under `/sentinel/<app>/` in SSM Parameter Store. The function can read them and cannot write them.
 
 | Name | Meaning |
 |---|---|
 | `armed` | `armed` to let automatic tripwires cut. Missing or anything else is disarmed. |
 | `all-clear` | Set to the cutoff id from the alert to stop tier two. An id from an earlier cutoff is not accepted. |
-| `state` | Written by the function. Absent means watching. |
+
+## The incident record
+
+One item in a DynamoDB table, `hme-sentinel-<app>-cutoff-record`. The function replaces it only if its revision is still the one it read, so a write based on a stale read is refused by the table. Every write also adds a history item. The table has point-in-time recovery and deletion protection, and is kept if the stack is deleted. No record means watching.
+
+## Watched from outside
+
+| Alarm | Fires when |
+|---|---|
+| Missed tick | No tick has completed for three minutes |
+| Unfinished work | An incident owes a step, or is halted and needs an administrator |
+| Undelivered event | EventBridge could not deliver an event to the function |
+| Function error | A run failed: a tripwire could not finish, or a tick could not read or save the record |
+
+Changes to the record table or to these alarms are tripwires.
 
 ## Install
 
@@ -76,7 +90,7 @@ Give the all-clear, using the id from the alert:
 aws ssm put-parameter --name /sentinel/<app>/all-clear --value <id> --type String --overwrite
 ```
 
-The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate, re-enable keys and access keys, cancel any scheduled deletion, delete the `state` setting, then arm again. Disarm first, because re-enabling a key is itself a tripwire.
+The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate, re-enable keys and access keys, cancel any scheduled deletion, then arm again. A stood-down or finished incident needs no reset: the next tripwire starts a new one. A halted incident is cleared by an administrator deleting the record item. Disarm first, because re-enabling a key is itself a tripwire.
 
 ## Known limits
 
@@ -88,7 +102,7 @@ The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate
 - The foreign-key-use rule compares the caller's full ARN. That is right for an IAM user. A caller that is an assumed role shows a session ARN that differs from the role's ARN, so the rule must be reworked and tested before the allowed caller is a role.
 - Permission to invoke the function is permission to start a deletion countdown, armed or not. Grant it to nobody but the administrator.
 - Disarming stops new automatic cuts only. It does not stop an open incident's countdown or a manual sever.
-- The record lives in one Parameter Store setting with one writer. Parameter Store keeps earlier versions as history, but there is no conditional write. The function's role holds the deletion permission itself, so the countdown in the code does not bind anyone who takes over that role.
+- The function's role holds the deletion permission itself, so the countdown in the code does not bind anyone who takes over that role. That role can write items in the record table, history included; it cannot delete them. Point-in-time recovery is the copy it cannot reach.
 - The tamper rules were written from documentation, not from captured events, and the function they call may be the thing tampered with. They are a second line, not a guarantee.
-- An event that fails every retry is sent to the alert topic. Missed ticks are not separately detected.
+- An event that fails every retry inside Lambda is sent to the alert topic. Writes to the record table's items by another principal are not a tripwire: item-level calls are not management events.
 - Notices and alerts are delivered at least once. The record is saved before a message is sent, so nothing is announced that the record does not hold, but a message can repeat if the save after sending fails. Every message carries the incident id; a receiver must treat a repeat as the same event.

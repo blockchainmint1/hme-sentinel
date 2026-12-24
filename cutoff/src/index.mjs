@@ -13,6 +13,9 @@ const ports = awsPorts({
 
 export async function handler(event) {
   const result = await handle(event, ports, config, new Date());
-  if (result.action !== 'none' || result.reason === 'disarmed') console.log(JSON.stringify({ sentinel: config.app, ...result }));
+  const routine = result.action === 'none' && !result.incomplete && ['watching', 'stood-down', 'waiting', 'window passed'].includes(result.reason);
+  if (!routine) console.log(JSON.stringify({ sentinel: config.app, ...result }));
+  // Unfinished work is a failed run: the function-error alarm is the signal, and every tick tries again.
+  if (result.incomplete) throw new Error(`sentinel incomplete: ${result.incomplete.join('; ').slice(0, 500)}`);
   return result;
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STATUS, classify, configFromEnv, handle, readConfig, sever, tick } from '../src/core.mjs';
+import { STATUS, classify, configFromEnv, handle, readConfig, sever, stateProblem, tick } from '../src/core.mjs';
 
 const KEY_A = 'arn:aws:kms:us-east-1:111122223333:key/11111111-1111-1111-1111-111111111111';
 const KEY_B = 'arn:aws:kms:us-east-1:111122223333:key/22222222-2222-2222-2222-222222222222';
@@ -22,11 +22,11 @@ const auto = { manual: false, wire: 'api-call', summary: 'test' };
 function world(overrides = {}) {
   const w = {
     state: { status: STATUS.watching }, armed: 'armed', allClear: null,
-    disabled: [], deactivated: [], paused: [], scheduled: [], alerts: [], notices: [], fail: new Set(), n: 0,
+    disabled: [], deactivated: [], paused: [], scheduled: [], pending: new Map(), alerts: [], notices: [], fail: new Set(), n: 0,
   };
   const guard = (label) => { if (w.fail.has(label)) throw new Error(`${label} refused`); };
   w.ports = {
-    newId: () => `id${++w.n}`,
+    newId: () => `0000000000${String(++w.n).padStart(2, '0')}`,
     readState: async () => structuredClone(w.state),
     writeState: async (s) => { guard('writeState'); w.state = structuredClone(s); },
     readArmed: async () => w.armed,
@@ -34,7 +34,13 @@ function world(overrides = {}) {
     disableKey: async (arn) => { guard(`disable:${arn}`); w.disabled.push(arn); },
     deactivateAccessKeys: async (u) => { guard('deactivate'); w.deactivated.push(u); },
     setPause: async (n) => { guard('pause'); w.paused.push(n); },
-    scheduleKeyDeletion: async (arn, days) => { guard(`schedule:${arn}`); w.scheduled.push([arn, days]); },
+    keyStatus: async (arn) => { guard('keyStatus'); return { state: w.pending.has(arn) ? 'PendingDeletion' : 'Disabled', pendingDeletion: w.pending.has(arn), deletionDate: w.pending.get(arn) ?? null }; },
+    scheduleKeyDeletion: async (arn, days) => {
+      if (w.pending.has(arn)) throw new Error('KMSInvalidStateException: pending deletion'); // as KMS does
+      guard(`schedule:${arn}`); w.scheduled.push([arn, days]); w.pending.set(arn, '2027-01-08T00:15:00.000Z');
+      if (w.fail.has(`after-schedule:${arn}`)) throw new Error('reply lost');
+      return w.pending.get(arn);
+    },
     alert: async (subject, body) => { guard('alert'); w.alerts.push({ subject, body }); },
     notify: async (m) => { guard('notify'); w.notices.push(m); },
     ...overrides,
@@ -68,15 +74,36 @@ test('a second tripwire neither repeats the cut nor moves the deadline', async (
   assert.equal(w.alerts.length, 1);
 });
 
-test('one failing step does not stop the others, and is reported', async () => {
+test('one failing step does not stop the others, is reported, and is retried on every tick without moving the deadline', async () => {
   const w = world();
   w.fail.add(`disable:${KEY_A}`).add('deactivate');
   const r = await sever(w.ports, config, auto, T0);
   assert.equal(r.action, 'severed');
   assert.deepEqual(w.disabled, [KEY_B]);
   assert.deepEqual(w.paused, ['/demo/pause']);
-  assert.equal(r.errors.length, 2);
-  assert.match(w.alerts[0].subject, /WITH ERRORS/);
+  assert.deepEqual(r.incomplete, [`disable ${KEY_A}`, 'deactivate demo-app']);
+  assert.match(w.alerts[0].subject, /SEVERED INCOMPLETE/);
+  const waiting = await tick(w.ports, config, at(60));
+  assert.equal(waiting.incomplete.length, 2, 'still owed while the fault lasts');
+  w.fail.clear();
+  const done = await tick(w.ports, config, at(120));
+  assert.equal(done.incomplete, undefined);
+  assert.deepEqual(w.disabled, [KEY_B, KEY_A]);
+  assert.deepEqual(w.deactivated, ['demo-app']);
+  assert.equal(w.state.deadline, r.deadline);
+});
+
+test('an alert or notice that could not be sent is sent by a later tick', async () => {
+  const w = world();
+  w.fail.add('alert').add('notify');
+  const r = await sever(w.ports, config, auto, T0);
+  assert.deepEqual(r.incomplete, ['notice sever', 'alert severed']);
+  w.fail.clear();
+  await tick(w.ports, config, at(60));
+  assert.match(w.alerts[0].subject, new RegExp(`all-clear id ${r.id}`));
+  assert.equal(w.notices[0].type, 'sentinel.sever');
+  await tick(w.ports, config, at(120));
+  assert.equal(w.alerts.length, 1, 'sent once');
 });
 
 test('if the state cannot be saved the run fails, so the event is retried', async () => {
@@ -120,18 +147,23 @@ test('tick waits before the deadline and destroys nothing', async () => {
   assert.deepEqual(w.scheduled, []);
 });
 
-test('at the deadline only keys marked destroy are scheduled for deletion', async () => {
+test('at the deadline only keys marked destroy are scheduled for deletion, and the date is recorded', async () => {
   const w = world();
   const s = await sever(w.ports, config, auto, T0);
   const r = await tick(w.ports, config, at(900));
   assert.equal(r.action, 'destroying');
+  assert.equal(r.incomplete, undefined);
   assert.deepEqual(w.scheduled, [[KEY_A, 7]]);
   assert.equal(w.state.status, STATUS.destroying);
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
   assert.equal(w.state.eraseAfter, '2027-01-02T00:15:00.000Z');
   assert.deepEqual(w.notices.at(-1), { type: 'sentinel.destroy', app: 'demo', id: s.id, at: '2027-01-01T00:15:00.000Z', eraseAfter: '2027-01-02T00:15:00.000Z' });
+  assert.match(w.alerts.at(-1).subject, /DESTROY/);
+  assert.deepEqual(w.alerts.at(-1).body.deletion, w.state.deletion);
   // later ticks are quiet
-  assert.equal((await tick(w.ports, config, at(960))).action, 'none');
+  await tick(w.ports, config, at(960));
   assert.equal(w.scheduled.length, 1);
+  assert.equal(w.notices.filter((n) => n.type === 'sentinel.destroy').length, 1);
 });
 
 test('an all-clear naming this cutoff stands it down, even after the deadline has passed', async () => {
@@ -156,14 +188,81 @@ test('an all-clear for a different cutoff, or a stale one, is not accepted', asy
   assert.equal((await tick(w.ports, config, at(900))).action, 'destroying');
 });
 
-test('a failed deletion keeps the cutoff severed and is retried on the next tick', async () => {
+test('deletion is recorded as begun before the first request, and a failed request is retried', async () => {
   const w = world();
   await sever(w.ports, config, auto, T0);
   w.fail.add(`schedule:${KEY_A}`);
-  assert.equal((await tick(w.ports, config, at(900))).action, 'retry');
-  assert.equal(w.state.status, STATUS.severed);
+  const r = await tick(w.ports, config, at(900));
+  assert.equal(w.state.status, STATUS.destroying);
+  assert.deepEqual(r.incomplete, [`schedule deletion ${KEY_A}`]);
+  assert.equal(w.notices.some((n) => n.type === 'sentinel.destroy'), false, 'no completion notice while a key is unscheduled');
   w.fail.clear();
-  assert.equal((await tick(w.ports, config, at(960))).action, 'destroying');
+  assert.equal((await tick(w.ports, config, at(960))).incomplete, undefined);
+  assert.deepEqual(w.scheduled, [[KEY_A, 7]]);
+});
+
+test('if the record of begun deletion cannot be saved, nothing is requested', async () => {
+  const w = world();
+  await sever(w.ports, config, auto, T0);
+  w.fail.add('writeState');
+  await assert.rejects(tick(w.ports, config, at(900)), /writeState refused/);
+  assert.deepEqual(w.scheduled, []);
+  assert.equal(w.state.status, STATUS.severed);
+});
+
+test('a deletion that KMS accepted but that was never recorded is found again, not repeated or lost', async () => {
+  const w = world();
+  await sever(w.ports, config, auto, T0);
+  w.fail.add(`after-schedule:${KEY_A}`);
+  const r = await tick(w.ports, config, at(900));
+  assert.deepEqual(r.incomplete, [`schedule deletion ${KEY_A}`]);
+  w.fail.clear();
+  await tick(w.ports, config, at(960));
+  assert.deepEqual(w.state.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' } });
+  assert.equal(w.scheduled.length, 1);
+});
+
+test('once deletion has begun an all-clear never reads as stood down; it stops what is not yet requested and says so', async () => {
+  const both = readConfig({ ...baseConfig(), keys: [{ arn: KEY_A, onDeadline: 'destroy' }, { arn: KEY_B, onDeadline: 'destroy' }] });
+  const w = world();
+  const s = await sever(w.ports, both, auto, T0);
+  w.fail.add(`schedule:${KEY_B}`);
+  await tick(w.ports, both, at(900));
+  w.allClear = s.id; w.fail.clear();
+  const r = await tick(w.ports, both, at(960));
+  assert.equal(w.state.status, STATUS.destroying);
+  assert.match(w.alerts.at(-1).subject, /NOT stood down/);
+  assert.deepEqual(w.alerts.at(-1).body.deletion, { [KEY_A]: { date: '2027-01-08T00:15:00.000Z' }, [KEY_B]: { date: null } });
+  await tick(w.ports, both, at(1020));
+  assert.deepEqual(w.scheduled, [[KEY_A, 7]], 'the second key is not requested after the late all-clear');
+  assert.ok(r.incomplete.some((u) => u.startsWith('halted')));
+});
+
+test('a configuration that changed during an incident halts deletion entirely', async () => {
+  const w = world();
+  await sever(w.ports, config, auto, T0);
+  const wider = readConfig({ ...baseConfig(), keys: [{ arn: KEY_A, onDeadline: 'destroy' }, { arn: KEY_B, onDeadline: 'destroy' }] });
+  const r = await tick(w.ports, wider, at(900));
+  assert.deepEqual(w.scheduled, []);
+  assert.equal(w.state.status, STATUS.severed);
+  assert.match(w.alerts.at(-1).subject, /HALTED/);
+  assert.ok(r.incomplete.some((u) => u.startsWith('halted')));
+  await tick(w.ports, config, at(960));
+  assert.deepEqual(w.scheduled, [], 'stays halted even if the configuration is put back');
+});
+
+test('a sever-only deployment never deletes and never sends an erase notice', async () => {
+  const keep = readConfig({ ...baseConfig(), keys: [{ arn: KEY_A, onDeadline: 'keep' }] });
+  const w = world();
+  await sever(w.ports, keep, auto, T0);
+  const r = await tick(w.ports, keep, at(900));
+  assert.equal(r.reason, 'window passed');
+  assert.equal(r.incomplete, undefined);
+  assert.deepEqual(w.scheduled, []);
+  assert.deepEqual(w.notices.map((n) => n.type), ['sentinel.sever']);
+  assert.match(w.alerts.at(-1).subject, /window passed/);
+  await tick(w.ports, keep, at(960));
+  assert.equal(w.alerts.length, 2);
 });
 
 test('after a stand-down or a destroy, a new tripwire cuts again with a new id and deadline', async () => {
@@ -183,22 +282,63 @@ test('after a stand-down or a destroy, a new tripwire cuts again with a new id a
   }
 });
 
-test('unreadable state does not stop a cut', async () => {
-  const w = world({ readState: async () => { throw new Error('bad json'); } });
-  const r = await sever(w.ports, config, auto, T0);
-  assert.equal(r.action, 'severed');
-  assert.deepEqual(w.disabled, [KEY_A, KEY_B]);
-  assert.match(r.errors[0], /read state: bad json/);
-  assert.equal(w.state.status, STATUS.severed);
+test('unreadable or invalid state: containment still happens, the record is not replaced, the run fails', async () => {
+  const w = world();
+  const first = await sever(w.ports, config, auto, T0);
+  const saved = structuredClone(w.state);
+  const broken = { ...w.ports, readState: async () => { throw new Error('bad json'); } };
+  await assert.rejects(sever(broken, config, auto, at(40)), /incident record left untouched/);
+  assert.deepEqual(w.state, saved);
+  assert.equal(w.disabled.length, 4, 'keys were disabled again');
+  assert.match(w.alerts.at(-1).subject, /no countdown started/);
+  // a record with a bad deadline is refused the same way, and a tick will not act on it
+  w.state.deadline = 'soon';
+  await assert.rejects(sever(w.ports, config, auto, at(50)), /bad or disordered times/);
+  await assert.rejects(tick(w.ports, config, at(2000)), /nothing will be deleted/);
+  assert.deepEqual(w.scheduled, []);
+  assert.equal(first.id, saved.id);
 });
 
-test('changes to the cutoff\'s own settings are reported and never cut', async () => {
-  const put = (name, arn = 'arn:aws:sts::111122223333:assumed-role/Admin/me') => ({ source: 'aws.ssm', 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource: 'ssm.amazonaws.com', eventName: 'PutParameter', requestParameters: { name }, userIdentity: { arn } } });
+test('stateProblem names what is wrong with a stored record', () => {
+  const good = { status: 'severed', id: 'abc123', at: T0.toISOString(), deadline: at(900).toISOString(), keys: [KEY_A], destroy: [KEY_A], todo: { disable: [], users: [], pause: [], notices: [], alerts: [] } };
+  assert.equal(stateProblem({ status: 'watching' }), null);
+  assert.equal(stateProblem(good), null);
+  assert.match(stateProblem({ ...good, status: 'gone' }), /status/);
+  assert.match(stateProblem({ ...good, id: '' }), /id/);
+  assert.match(stateProblem({ ...good, deadline: T0.toISOString() }), /times/);
+  assert.match(stateProblem({ ...good, destroy: [KEY_B] }), /within the key list/);
+  assert.match(stateProblem({ ...good, todo: {} }), /work lists/);
+  assert.match(stateProblem({ ...good, status: 'destroying' }), /deletion record/);
+  assert.match(stateProblem(null), /object/);
+});
+
+test('the same event delivered again is not a new incident, during one or after a stand-down', async () => {
+  const w = world();
+  const e1 = { ...auto, eventId: 'e-1' }, e2 = { ...auto, eventId: 'e-2' };
+  const first = await sever(w.ports, config, e1, T0);
+  assert.equal((await sever(w.ports, config, e2, at(10))).reason, 'already severed');
+  w.allClear = first.id;
+  await tick(w.ports, config, at(60));
+  assert.equal((await sever(w.ports, config, e1, at(90))).reason, 'event already handled');
+  assert.equal((await sever(w.ports, config, e2, at(91))).reason, 'event already handled');
+  assert.equal((await sever(w.ports, config, { ...auto, eventId: 'e-3' }, at(92))).action, 'severed');
+});
+
+const USER = { type: 'IAMUser', arn: 'arn:aws:iam::111122223333:user/someone' };
+const SELF = { type: 'AssumedRole', arn: 'arn:aws:sts::111122223333:assumed-role/hme-sentinel-demo-cutoff/hme-sentinel-demo-cutoff', sessionContext: { sessionIssuer: { arn: 'arn:aws:iam::111122223333:role/hme-sentinel-demo-cutoff' } } };
+const trail = (eventSource, eventName, userIdentity = USER, requestParameters = {}) => ({ 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource, eventName, eventID: 'e1', userIdentity, requestParameters } });
+
+test('changes to the cutoff\'s own settings are reported and never cut, single or batch', async () => {
+  const put = (name, who) => trail('ssm.amazonaws.com', 'PutParameter', who, { name });
   assert.equal(classify(put('/sentinel/demo/armed'), config).kind, 'report');
   assert.equal(classify(put('/sentinel/demo/all-clear'), config).kind, 'report');
   assert.equal(classify(put('/sentinel/other/armed'), config).kind, 'ignore');
   assert.equal(classify(put('/unrelated'), config).kind, 'ignore');
-  assert.equal(classify(put('/sentinel/demo/state', 'arn:aws:sts::111122223333:assumed-role/hme-sentinel-demo-cutoff/x'), config).kind, 'ignore');
+  assert.equal(classify(put('/sentinel/demo/state', SELF), config).kind, 'ignore');
+  const batch = classify(trail('ssm.amazonaws.com', 'DeleteParameters', USER, { names: ['/x', '/sentinel/demo/armed'] }), config);
+  assert.equal(batch.kind, 'report');
+  assert.match(batch.summary, /DeleteParameters \/sentinel\/demo\/armed by/);
+  assert.equal(classify(trail('ssm.amazonaws.com', 'GetParameter', USER, { name: '/sentinel/demo/armed' }), config).kind, 'ignore');
   const w = world();
   const r = await handle(put('/sentinel/demo/armed'), w.ports, config, T0);
   assert.equal(r.action, 'reported');
@@ -207,25 +347,38 @@ test('changes to the cutoff\'s own settings are reported and never cut', async (
 });
 
 test('tampering with the cutoff itself is a tripwire', () => {
-  const call = (eventSource, eventName) => ({ source: 'aws.lambda', 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource, eventName, userIdentity: { arn: 'arn:aws:iam::111122223333:user/x' } } });
-  assert.equal(classify(call('lambda.amazonaws.com', 'UpdateFunctionCode20150331v2'), config).kind, 'sever');
-  assert.equal(classify(call('events.amazonaws.com', 'DisableRule'), config).kind, 'sever');
-  assert.equal(classify(call('iam.amazonaws.com', 'PutRolePolicy'), config).kind, 'sever');
+  assert.equal(classify(trail('lambda.amazonaws.com', 'UpdateFunctionCode20150331v2'), config).kind, 'sever');
+  assert.equal(classify(trail('events.amazonaws.com', 'DisableRule'), config).kind, 'sever');
+  assert.equal(classify(trail('iam.amazonaws.com', 'PutRolePolicy'), config).kind, 'sever');
 });
 
-test('classify: tick, manual, tripwires, own actions and unknown shapes', () => {
+test('classify: tick, manual, tripwires, own actions, incomplete and unknown shapes', () => {
   assert.deepEqual(classify({ sentinel: 'tick' }, config), { kind: 'tick' });
   assert.equal(classify({ sentinel: 'sever', reason: 'drill' }, config).trigger.manual, true);
-  const call = (arn) => ({ source: 'aws.kms', 'detail-type': 'AWS API Call via CloudTrail', detail: { eventSource: 'kms.amazonaws.com', eventName: 'Decrypt', eventID: 'e1', userIdentity: { arn } } });
-  const foreign = classify(call('arn:aws:iam::111122223333:user/someone'), config);
+  const foreign = classify(trail('kms.amazonaws.com', 'Decrypt'), config);
   assert.equal(foreign.kind, 'sever');
   assert.equal(foreign.trigger.manual, false);
+  assert.equal(foreign.trigger.eventId, 'e1');
   assert.match(foreign.trigger.summary, /Decrypt by arn:aws:iam::111122223333:user\/someone/);
-  assert.equal(classify(call('arn:aws:sts::111122223333:assumed-role/hme-sentinel-demo-cutoff/hme-sentinel-demo-cutoff'), config).kind, 'ignore');
-  assert.equal(classify({ source: 'aws.guardduty', 'detail-type': 'GuardDuty Finding', detail: { type: 'X', severity: 8 } }, config).kind, 'sever');
-  const alarm = (value) => ({ source: 'aws.cloudwatch', 'detail-type': 'CloudWatch Alarm State Change', detail: { alarmName: 'a', state: { value } } });
+  assert.equal(classify(trail('kms.amazonaws.com', 'DisableKey', SELF), config).kind, 'ignore');
+  // a role that merely has our name in another account, or in its session name, is not us
+  const lookalike = { type: 'AssumedRole', arn: 'arn:aws:sts::999999999999:assumed-role/hme-sentinel-demo-cutoff/x', sessionContext: { sessionIssuer: { arn: 'arn:aws:iam::999999999999:role/hme-sentinel-demo-cutoff' } } };
+  assert.equal(classify(trail('kms.amazonaws.com', 'Decrypt', lookalike), config).kind, 'sever');
+  const named = { type: 'AssumedRole', arn: 'arn:aws:sts::111122223333:assumed-role/Other/:assumed-role/hme-sentinel-demo-cutoff/', sessionContext: { sessionIssuer: { arn: 'arn:aws:iam::111122223333:role/Other' } } };
+  assert.equal(classify(trail('kms.amazonaws.com', 'Decrypt', named), config).kind, 'sever');
+  // incomplete records never cut
+  for (const drop of ['eventSource', 'eventName', 'eventID', 'userIdentity']) {
+    const e = trail('kms.amazonaws.com', 'Decrypt'); delete e.detail[drop];
+    assert.equal(classify(e, config).kind, 'ignore', drop);
+  }
+  assert.equal(classify(trail('s3.amazonaws.com', 'GetObject'), config).kind, 'ignore');
+  const finding = (detail) => ({ source: 'aws.guardduty', 'detail-type': 'GuardDuty Finding', detail });
+  assert.equal(classify(finding({ id: 'f1', type: 'X', severity: 8 }), config).kind, 'sever');
+  assert.equal(classify(finding({ severity: 8 }), config).kind, 'ignore');
+  const alarm = (value, id = 'ev1') => ({ id, source: 'aws.cloudwatch', 'detail-type': 'CloudWatch Alarm State Change', detail: { alarmName: 'a', state: { value } } });
   assert.equal(classify(alarm('ALARM'), config).kind, 'sever');
   assert.equal(classify(alarm('OK'), config).kind, 'ignore');
+  assert.equal(classify(alarm('ALARM', null), config).kind, 'ignore');
   for (const junk of [null, 'x', {}, { source: 'aws.s3' }, { sentinel: 'destroy' }, { sentinel: 'all-clear' }]) {
     assert.equal(classify(junk, config).kind, 'ignore');
   }
@@ -233,7 +386,7 @@ test('classify: tick, manual, tripwires, own actions and unknown shapes', () => 
 
 test('handle routes an event end to end', async () => {
   const w = world();
-  const r = await handle({ source: 'aws.guardduty', 'detail-type': 'GuardDuty Finding', detail: { type: 'X', severity: 8 } }, w.ports, config, T0);
+  const r = await handle({ source: 'aws.guardduty', 'detail-type': 'GuardDuty Finding', detail: { id: 'f1', type: 'X', severity: 8 } }, w.ports, config, T0);
   assert.equal(r.action, 'severed');
   assert.equal((await handle({ sentinel: 'tick' }, w.ports, config, at(900))).action, 'destroying');
   assert.equal((await handle({ anything: 1 }, w.ports, config, at(901))).action, 'none');
@@ -251,6 +404,7 @@ test('readConfig refuses anything loose', () => {
   bad({ eraseDelaySeconds: -1 }, /eraseDelaySeconds/);
   bad({ selfRoleName: '' }, /selfRoleName/);
   bad({ callerUsers: [''] }, /callerUsers/);
+  bad({ keys: [{ arn: KEY_A, onDeadline: 'keep' }, { arn: KEY_B.replace('111122223333', '999999999999'), onDeadline: 'keep' }] }, /one account/);
   assert.throws(() => readConfig(null), /missing/);
 });
 

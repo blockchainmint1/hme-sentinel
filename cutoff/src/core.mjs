@@ -5,6 +5,11 @@
 // Tier two (destroy): if no all-clear names this exact cutoff before its deadline,
 // schedule deletion of the keys marked `destroy` and tell the application.
 //
+// Every step of an incident is recorded in the state as work still to do, and every tick
+// retries what is unfinished without moving the deadline. The set of keys that may be
+// deleted is fixed when the incident starts. Deletion is recorded as begun before the
+// first request is made, and from then on the incident can never read as stood down.
+//
 // Nothing here can enable a key, clear a pause, read a secret or sign anything.
 
 export const STATUS = Object.freeze({
@@ -44,7 +49,10 @@ export function readConfig(raw) {
   if (!Number.isInteger(deletionDays) || deletionDays < MIN_DELETION_DAYS || deletionDays > MAX_DELETION_DAYS) fail(`deletionDays must be ${MIN_DELETION_DAYS} to ${MAX_DELETION_DAYS}`);
   const eraseDelaySeconds = raw.eraseDelaySeconds;
   if (!Number.isInteger(eraseDelaySeconds) || eraseDelaySeconds < 0) fail('eraseDelaySeconds must be a whole number');
-  if (typeof raw.selfRoleName !== 'string' || raw.selfRoleName === '') fail('selfRoleName is required');
+  if (typeof raw.selfRoleName !== 'string' || !/^[\w+=,.@-]{1,64}$/.test(raw.selfRoleName)) fail('selfRoleName is required');
+  // Every key must be in one account: the cutoff's own role is identified by that account.
+  const [, partition, , , account] = keys[0].arn.split(':');
+  if (keys.some((k) => k.arn.split(':')[4] !== account)) fail('all keys must be in one account');
   return Object.freeze({
     app,
     keys: Object.freeze(keys),
@@ -54,6 +62,7 @@ export function readConfig(raw) {
     deletionDays,
     eraseDelaySeconds,
     selfRoleName: raw.selfRoleName,
+    selfRoleArn: `arn:${partition}:iam::${account}:role/${raw.selfRoleName}`,
   });
 }
 
@@ -75,18 +84,99 @@ export function configFromEnv(env) {
   });
 }
 
-/** The first tripwire wins: a later one never moves the deadline. */
-export async function sever(ports, config, trigger, now) {
-  // Only a cutoff still inside its window blocks a new one. After a stand-down or a destroy,
-  // a fresh tripwire cuts again: if someone restored the keys without resetting the state,
-  // ignoring it would leave them unguarded. Unreadable state must not stop a cut either.
-  const preErrors = [];
-  let state;
-  try { state = await ports.readState(); }
-  catch (e) { state = { status: STATUS.watching }; preErrors.push(`read state: ${e instanceof Error ? e.message : String(e)}`); }
-  if (state.status === STATUS.severed) {
-    return { action: 'none', reason: `already ${state.status}`, id: state.id };
+const MAX_SEEN = 40;
+const msg = (e) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
+const sameSet = (x, y) => x.length === y.length && [...x].sort().join('\n') === [...y].sort().join('\n');
+const destroySet = (config) => config.keys.filter((k) => k.onDeadline === 'destroy').map((k) => k.arn);
+const time = (v) => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : NaN);
+
+/** Returns why a stored state cannot be trusted, or null. An untrusted state halts everything destructive. */
+export function stateProblem(state) {
+  if (!state || typeof state !== 'object') return 'not an object';
+  if (!Object.values(STATUS).includes(state.status)) return 'unknown status';
+  if (state.seen !== undefined && (!Array.isArray(state.seen) || state.seen.some((s) => typeof s !== 'string'))) return 'bad event history';
+  if (state.status === STATUS.watching) return null;
+  if (typeof state.id !== 'string' || !/^[\w-]{1,64}$/.test(state.id)) return 'bad incident id';
+  if (!(time(state.at) < time(state.deadline))) return 'bad or disordered times';
+  const lists = [state.keys, state.destroy, state.todo?.disable, state.todo?.users, state.todo?.pause, state.todo?.notices, state.todo?.alerts];
+  if (lists.some((l) => !Array.isArray(l) || l.some((s) => typeof s !== 'string'))) return 'bad work lists';
+  if (state.destroy.some((arn) => !state.keys.includes(arn))) return 'deletion set is not within the key list';
+  if (state.status === STATUS.destroying) {
+    if (!state.deletion || typeof state.deletion !== 'object') return 'no deletion record';
+    if (!sameSet(Object.keys(state.deletion), state.destroy)) return 'deletion record does not match the deletion set';
   }
+  return null;
+}
+
+const unfinished = (state) => {
+  const t = state.todo;
+  const out = [...t.disable.map((a) => `disable ${a}`), ...t.users.map((u) => `deactivate ${u}`), ...t.pause.map((p) => `pause ${p}`),
+    ...t.notices.map((n) => `notice ${n}`), ...t.alerts.map((a) => `alert ${a}`)];
+  if (state.status === STATUS.destroying) for (const [arn, d] of Object.entries(state.deletion)) if (!d.date) out.push(`schedule deletion ${arn}`);
+  if (state.halted) out.push(`halted: ${state.halted}`);
+  return out;
+};
+
+function alertText(kind, state, config) {
+  const id = state.id;
+  const left = unfinished(state).filter((u) => !u.startsWith('alert '));
+  const body = { id, deadline: state.deadline, trigger: state.trigger, unfinished: left, errors: state.errors ?? [] };
+  if (kind === 'severed') return [`[${config.app}] SEVERED ${left.length ? 'INCOMPLETE ' : ''}- all-clear id ${id} before ${state.deadline}`, body];
+  if (kind === 'stood-down') return [`[${config.app}] all-clear accepted for ${id}; nothing was scheduled for deletion; keys remain disabled until restored by hand`, { ...body, leftUndone: state.leftUndone ?? [] }];
+  if (kind === 'expired') return [`[${config.app}] window passed for ${id}; nothing is marked for deletion; keys remain disabled`, body];
+  if (kind === 'halted') return [`[${config.app}] HALTED ${id}: ${state.halted}. Nothing will be deleted. Needs an administrator`, body];
+  if (kind === 'late-clear') return [`[${config.app}] all-clear for ${id} came after deletion began: NOT stood down. Cancel each pending deletion by hand`, { ...body, deletion: state.deletion }];
+  if (kind === 'destroy') return [`[${config.app}] DESTROY ${id}: ${Object.keys(state.deletion).length} key(s) pending deletion`, { ...body, deletion: state.deletion, eraseAfter: state.eraseAfter }];
+  return [`[${config.app}] ${kind} ${id}`, body];
+}
+
+/** Try everything still owed. Mutates `state`; returns true if anything changed. */
+async function work(ports, config, state) {
+  const t = state.todo;
+  const errors = [];
+  let changed = false;
+  const drain = async (list, label, fn) => {
+    for (const item of [...list]) {
+      try { await fn(item); list.splice(list.indexOf(item), 1); changed = true; }
+      catch (e) { errors.push(`${label} ${item}: ${msg(e)}`); }
+    }
+  };
+  // Keys first: once they are disabled nothing sealed can be opened and nothing can be signed.
+  await drain(t.disable, 'disable', (arn) => ports.disableKey(arn));
+  await drain(t.users, 'deactivate access keys of', (u) => ports.deactivateAccessKeys(u));
+  await drain(t.pause, 'pause', (n) => ports.setPause(n));
+
+  if (state.status === STATUS.destroying && !state.halted) {
+    for (const [arn, d] of Object.entries(state.deletion)) {
+      if (d.date) continue;
+      try {
+        // Ask KMS first: a request that succeeded but was never recorded must not be repeated or lost.
+        const seen = ports.keyStatus ? await ports.keyStatus(arn) : null;
+        if (seen?.pendingDeletion) d.date = seen.deletionDate ?? 'pending';
+        else d.date = (await ports.scheduleKeyDeletion(arn, config.deletionDays)) ?? 'pending';
+        changed = true;
+      } catch (e) { errors.push(`schedule deletion ${arn}: ${msg(e)}`); }
+    }
+    if (Object.values(state.deletion).every((d) => d.date) && !state.announced) {
+      state.announced = true; t.notices.push('destroy'); t.alerts.push('destroy'); changed = true;
+    }
+  }
+  await drain(t.notices, 'notice', (kind) => ports.notify(kind === 'destroy'
+    ? { type: 'sentinel.destroy', app: config.app, id: state.id, at: state.destroyAt, eraseAfter: state.eraseAfter }
+    : { type: 'sentinel.sever', app: config.app, id: state.id, at: state.at, deadline: state.deadline }));
+  await drain(t.alerts, 'alert', (kind) => ports.alert(...alertText(kind, state, config)));
+  if (errors.length || state.errors?.length) { state.errors = errors.slice(0, 5); changed = true; }
+  return changed;
+}
+
+const result = (action, state, extra = {}) => {
+  const left = state?.todo ? unfinished(state) : [];
+  return { action, id: state?.id, ...extra, ...(left.length ? { incomplete: left } : {}) };
+};
+
+/** The first tripwire wins: a later one never moves the deadline or replaces the incident. */
+export async function sever(ports, config, trigger, now) {
+  // Armed is read before anything is touched: if it cannot be read the run fails and is retried.
   if (!trigger.manual) {
     const armed = await ports.readArmed();
     if (armed !== 'armed') {
@@ -94,71 +184,124 @@ export async function sever(ports, config, trigger, now) {
       return { action: 'none', reason: 'disarmed' };
     }
   }
+  let state, problem = null;
+  try { state = await ports.readState(); problem = stateProblem(state); }
+  catch (e) { problem = `unreadable: ${msg(e)}`; }
+  if (problem) {
+    // Contain anyway: disabling is reversible. But never write over a record that could not be
+    // read, and start no countdown on it. The run fails, so it is retried and the alarm fires.
+    const errors = [];
+    const attempt = async (label, fn) => { try { await fn(); } catch (e) { errors.push(`${label}: ${msg(e)}`); } };
+    for (const key of config.keys) await attempt(`disable ${key.arn}`, () => ports.disableKey(key.arn));
+    for (const user of config.callerUsers) await attempt(`deactivate access keys of ${user}`, () => ports.deactivateAccessKeys(user));
+    for (const name of config.pauseParameters) await attempt(`pause ${name}`, () => ports.setPause(name));
+    await attempt('alert', () => ports.alert(`[${config.app}] TRIPWIRE, STATE ${problem.slice(0, 40)}: containment attempted, no countdown started`, { trigger, problem, errors }));
+    throw new Error(`sentinel state ${problem}; containment attempted, incident record left untouched`);
+  }
 
-  const id = ports.newId();
-  const deadline = new Date(now.getTime() + config.windowSeconds * 1000).toISOString();
-  const errors = [...preErrors];
-  const attempt = async (label, fn) => {
-    try { await fn(); } catch (e) { errors.push(`${label}: ${e instanceof Error ? e.message : String(e)}`); }
+  const seen = state.seen ?? [];
+  if (trigger.eventId && seen.includes(trigger.eventId)) return { action: 'none', reason: 'event already handled', id: state.id };
+  const active = state.status === STATUS.severed || (state.status === STATUS.destroying && unfinished(state).length > 0);
+  if (active) {
+    // Remember the event, so a late second delivery after a stand-down is not a new incident.
+    if (trigger.eventId) await ports.writeState({ ...state, seen: [trigger.eventId, ...seen].slice(0, MAX_SEEN) }).catch(() => {});
+    return { action: 'none', reason: `already ${state.status}`, id: state.id };
+  }
+  // After a stand-down or a finished destroy a genuinely new tripwire cuts again: if someone
+  // restored the keys without resetting the state, ignoring it would leave them unguarded.
+
+  const next = {
+    status: STATUS.severed,
+    id: ports.newId(),
+    at: now.toISOString(),
+    deadline: new Date(now.getTime() + config.windowSeconds * 1000).toISOString(),
+    trigger,
+    previous: state.id ?? null,
+    keys: config.keys.map((k) => k.arn),
+    destroy: destroySet(config), // fixed now; a later configuration change cannot add to it
+    todo: { disable: config.keys.map((k) => k.arn), users: [...config.callerUsers], pause: [...config.pauseParameters], notices: ['sever'], alerts: ['severed'] },
+    seen: [...(trigger.eventId ? [trigger.eventId] : []), ...seen].slice(0, MAX_SEEN),
+    errors: [],
   };
-
-  // Keys first: once they are disabled nothing sealed can be opened and nothing can be signed.
-  for (const key of config.keys) await attempt(`disable ${key.arn}`, () => ports.disableKey(key.arn));
-  for (const user of config.callerUsers) await attempt(`deactivate access keys of ${user}`, () => ports.deactivateAccessKeys(user));
-  for (const name of config.pauseParameters) await attempt(`pause ${name}`, () => ports.setPause(name));
-
-  const next = { status: STATUS.severed, id, at: now.toISOString(), deadline, trigger, errors, previous: state.id ?? null };
-  // If the state cannot be saved the deadline cannot run; say so loudly and let the caller fail.
-  await ports.writeState(next);
-  await attempt('notify application', () => ports.notify({ type: 'sentinel.sever', app: config.app, id, at: next.at, deadline }));
-  await attempt('alert', () => ports.alert(
-    `[${config.app}] SEVERED ${errors.length ? 'WITH ERRORS ' : ''}- all-clear id ${id} before ${deadline}`,
-    { id, deadline, trigger, errors },
-  ));
-  return { action: 'severed', id, deadline, errors };
+  // Containment before the record, for speed; then the record before any message that names it.
+  const hold = { notices: next.todo.notices, alerts: next.todo.alerts };
+  next.todo.notices = []; next.todo.alerts = [];
+  await work(ports, config, next);
+  next.todo.notices = hold.notices; next.todo.alerts = hold.alerts;
+  try { await ports.writeState(next); }
+  catch (e) {
+    await ports.alert(`[${config.app}] SEVERED BUT NOT RECORDED: no countdown is running`, { trigger, error: msg(e), unfinished: unfinished(next) }).catch(() => {});
+    throw e;
+  }
+  if (await work(ports, config, next)) await ports.writeState(next);
+  return result('severed', next, { deadline: next.deadline, errors: next.errors });
 }
 
-/** Run on every tick. Does nothing unless a sever is waiting on its deadline. */
+/** Run on every tick. Retries unfinished work, then moves the incident on if it is time. */
 export async function tick(ports, config, now) {
   const state = await ports.readState();
-  if (state.status !== STATUS.severed) return { action: 'none', reason: state.status };
-
+  const problem = stateProblem(state);
+  if (problem) throw new Error(`sentinel state ${problem}; nothing will be deleted until an administrator repairs it`);
+  const save = async (changed) => { if (changed) await ports.writeState(state); };
+  if (state.status === STATUS.watching) return { action: 'none', reason: state.status };
+  if (state.status === STATUS.stoodDown) {
+    if (state.todo.alerts.length === 0) return { action: 'none', reason: state.status };
+    await work(ports, config, state).then(save); // only the stand-down alert can still be owed
+    return result('none', state, { reason: state.status });
+  }
   const allClear = await ports.readAllClear();
+  let changed = false;
+  if (state.status === STATUS.destroying && allClear === state.id && !state.lateClear) {
+    // Too late to stand down, but it does stop any deletion not yet requested. Decided before any retry.
+    state.lateClear = true; changed = true;
+    if (Object.values(state.deletion).some((d) => !d.date)) state.halted = 'all-clear arrived after deletion began';
+    state.todo.alerts.push('late-clear');
+  }
+  if (await work(ports, config, state)) changed = true;
+
+  if (state.status === STATUS.destroying) {
+    await save(changed);
+    return result('destroying', state, { deletion: state.deletion, eraseAfter: state.eraseAfter });
+  }
+
+  // status: severed. Deletion has not begun, by construction, so an all-clear is safe to accept.
   if (allClear === state.id) {
-    // Stood down: keys stay disabled. Restoring them is a human act, outside this function.
-    await ports.writeState({ ...state, status: STATUS.stoodDown, stoodDownAt: now.toISOString() });
-    await ports.alert(`[${config.app}] all-clear accepted for ${state.id}; keys remain disabled until restored by hand`, { id: state.id });
+    state.status = STATUS.stoodDown; state.stoodDownAt = now.toISOString();
+    state.leftUndone = unfinished(state).filter((u) => !u.startsWith('alert '));
+    state.todo = { disable: [], users: [], pause: [], notices: [], alerts: ['stood-down'] }; // an administrator has taken over
+    await ports.writeState(state);
+    await work(ports, config, state).then(save);
     return { action: 'stood-down', id: state.id };
   }
-  if (now.getTime() < Date.parse(state.deadline)) return { action: 'none', reason: 'waiting', id: state.id };
+  if (state.halted || state.expired || now.getTime() < Date.parse(state.deadline)) {
+    await save(changed);
+    return result('none', state, { reason: state.halted ? 'halted' : state.expired ? 'window passed' : 'waiting' });
+  }
 
-  const errors = [];
-  const destroyed = [];
-  for (const key of config.keys) {
-    if (key.onDeadline !== 'destroy') continue;
-    try { await ports.scheduleKeyDeletion(key.arn, config.deletionDays); destroyed.push(key.arn); }
-    catch (e) { errors.push(`schedule deletion ${key.arn}: ${e instanceof Error ? e.message : String(e)}`); }
+  // The deadline. Nothing destructive unless today's configuration is the one the incident began under.
+  if (!sameSet(state.keys, config.keys.map((k) => k.arn)) || !sameSet(state.destroy, destroySet(config))) {
+    state.halted = 'configuration changed since the cut'; state.todo.alerts.push('halted');
+  } else if (state.destroy.length === 0) {
+    state.expired = true; state.todo.alerts.push('expired'); // sever-only: no deletion, no erase notice
+  } else {
+    // Record that deletion has begun before the first request, so nothing can stand this down afterwards.
+    state.status = STATUS.destroying; state.destroyAt = now.toISOString();
+    state.eraseAfter = new Date(now.getTime() + config.eraseDelaySeconds * 1000).toISOString();
+    state.deletion = Object.fromEntries(state.destroy.map((arn) => [arn, { date: null }]));
   }
-  if (errors.length) {
-    // Stay `severed` so the next tick tries again; the keys are disabled meanwhile.
-    await ports.alert(`[${config.app}] DESTROY INCOMPLETE for ${state.id}, will retry`, { id: state.id, errors, destroyed }).catch(() => {});
-    return { action: 'retry', id: state.id, errors };
-  }
-  const eraseAfter = new Date(now.getTime() + config.eraseDelaySeconds * 1000).toISOString();
-  await ports.writeState({ ...state, status: STATUS.destroying, destroyAt: now.toISOString(), eraseAfter, destroyed });
-  try { await ports.notify({ type: 'sentinel.destroy', app: config.app, id: state.id, at: now.toISOString(), eraseAfter }); }
-  catch (e) { errors.push(`notify application: ${e instanceof Error ? e.message : String(e)}`); }
-  await ports.alert(
-    `[${config.app}] DESTROY: ${destroyed.length} key(s) scheduled for deletion in ${config.deletionDays} days (cutoff ${state.id})`,
-    { id: state.id, destroyed, eraseAfter, errors },
-  ).catch(() => {});
-  return { action: 'destroying', id: state.id, destroyed, eraseAfter, errors };
+  await ports.writeState(state);
+  await work(ports, config, state).then(save);
+  if (state.status === STATUS.destroying) return result('destroying', state, { deletion: state.deletion, eraseAfter: state.eraseAfter });
+  return result('none', state, { reason: state.halted ? 'halted' : 'window passed' });
 }
+
+const TRAIL_SOURCES = new Set(['kms.amazonaws.com', 'iam.amazonaws.com', 'ssm.amazonaws.com', 'lambda.amazonaws.com', 'events.amazonaws.com']);
+const SETTING_WRITES = new Set(['PutParameter', 'DeleteParameter', 'DeleteParameters']);
 
 /**
  * Turn an incoming event into a decision: tick, sever (with a short description of the
- * tripwire), or ignore. Unknown shapes are ignored and reported, never treated as a tripwire,
- * so a malformed event cannot take the service down.
+ * tripwire), report, or ignore. Anything incomplete or unexpected is ignored, never treated
+ * as a tripwire, so a malformed event cannot take the service down.
  */
 export function classify(event, config) {
   if (!event || typeof event !== 'object') return { kind: 'ignore', why: 'not an event' };
@@ -167,25 +310,35 @@ export function classify(event, config) {
     const reason = typeof event.reason === 'string' ? event.reason.slice(0, 200) : '';
     return { kind: 'sever', trigger: { manual: true, wire: 'manual', summary: reason || 'manual' } };
   }
-  const source = event.source;
+  const str = (v) => (typeof v === 'string' && v !== '' ? v : null);
   const detail = event.detail && typeof event.detail === 'object' ? event.detail : {};
   if (event['detail-type'] === 'AWS API Call via CloudTrail') {
-    const actor = String(detail.userIdentity?.arn ?? '');
-    if (actor.includes(`:assumed-role/${config.selfRoleName}/`)) return { kind: 'ignore', why: 'own action' };
-    if (detail.eventSource === 'ssm.amazonaws.com') {
+    const eventSource = str(detail.eventSource), eventName = str(detail.eventName), eventId = str(detail.eventID);
+    const who = detail.userIdentity && typeof detail.userIdentity === 'object' ? detail.userIdentity : null;
+    if (!eventSource || !eventName || !eventId || !who || !str(who.type)) return { kind: 'ignore', why: 'incomplete CloudTrail record' };
+    if (!TRAIL_SOURCES.has(eventSource)) return { kind: 'ignore', why: 'unexpected service' };
+    // Our own actions: the exact role, in the keys' account, as the session's issuer.
+    if (who.type === 'AssumedRole' && who.sessionContext?.sessionIssuer?.arn === config.selfRoleArn) return { kind: 'ignore', why: 'own action' };
+    const actor = str(who.arn) ?? str(who.principalId) ?? who.type;
+    if (eventSource === 'ssm.amazonaws.com') {
       // Arming, disarming and the all-clear are an administrator's proper acts: report, never cut.
-      const name = String(detail.requestParameters?.name ?? '');
-      if (!name.startsWith(`/sentinel/${config.app}/`)) return { kind: 'ignore', why: 'not our setting' };
-      return { kind: 'report', summary: `${detail.eventName ?? '?'} ${name} by ${actor || 'unknown'}`.slice(0, 300) };
+      if (!SETTING_WRITES.has(eventName)) return { kind: 'ignore', why: 'not a setting write' };
+      const one = str(detail.requestParameters?.name);
+      const many = Array.isArray(detail.requestParameters?.names) ? detail.requestParameters.names.filter(str) : [];
+      const ours = [...(one ? [one] : []), ...many].filter((n) => n.startsWith(`/sentinel/${config.app}/`));
+      if (ours.length === 0) return { kind: 'ignore', why: 'not our setting' };
+      return { kind: 'report', summary: `${eventName} ${ours.join(', ')} by ${actor}`.slice(0, 300) };
     }
-    return { kind: 'sever', trigger: { manual: false, wire: 'api-call', summary: `${detail.eventSource ?? source} ${detail.eventName ?? '?'} by ${actor || 'unknown'}`.slice(0, 300), eventId: detail.eventID ?? null } };
+    return { kind: 'sever', trigger: { manual: false, wire: 'api-call', summary: `${eventSource} ${eventName} by ${actor}`.slice(0, 300), eventId } };
   }
-  if (source === 'aws.guardduty' && event['detail-type'] === 'GuardDuty Finding') {
-    return { kind: 'sever', trigger: { manual: false, wire: 'guardduty', summary: `${detail.type ?? 'finding'} severity ${detail.severity ?? '?'}`.slice(0, 300), eventId: detail.id ?? null } };
+  if (event.source === 'aws.guardduty' && event['detail-type'] === 'GuardDuty Finding') {
+    if (!str(detail.id) || !str(detail.type)) return { kind: 'ignore', why: 'incomplete finding' };
+    return { kind: 'sever', trigger: { manual: false, wire: 'guardduty', summary: `${detail.type} severity ${detail.severity ?? '?'}`.slice(0, 300), eventId: detail.id } };
   }
-  if (source === 'aws.cloudwatch' && event['detail-type'] === 'CloudWatch Alarm State Change') {
+  if (event.source === 'aws.cloudwatch' && event['detail-type'] === 'CloudWatch Alarm State Change') {
+    if (!str(detail.alarmName) || !str(event.id)) return { kind: 'ignore', why: 'incomplete alarm event' };
     if (detail.state?.value !== 'ALARM') return { kind: 'ignore', why: 'alarm not in ALARM' };
-    return { kind: 'sever', trigger: { manual: false, wire: 'alarm', summary: `alarm ${detail.alarmName ?? '?'}`.slice(0, 300), eventId: event.id ?? null } };
+    return { kind: 'sever', trigger: { manual: false, wire: 'alarm', summary: `alarm ${detail.alarmName}`.slice(0, 300), eventId: event.id } };
   }
   return { kind: 'ignore', why: 'unrecognised event' };
 }

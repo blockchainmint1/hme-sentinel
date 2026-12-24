@@ -1,11 +1,10 @@
 // The AWS side of the ports. Uses only the SDK clients that ship with the Lambda
 // nodejs22.x runtime, so the deployed bundle has no third-party dependency.
-import { KMSClient, DisableKeyCommand, ScheduleKeyDeletionCommand } from '@aws-sdk/client-kms';
+import { KMSClient, DescribeKeyCommand, DisableKeyCommand, ScheduleKeyDeletionCommand } from '@aws-sdk/client-kms';
 import { IAMClient, ListAccessKeysCommand, UpdateAccessKeyCommand } from '@aws-sdk/client-iam';
 import { SSMClient, GetParameterCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
 import { randomBytes } from 'node:crypto';
-import { STATUS } from './core.mjs';
 
 export function awsPorts({ app, alertTopicArn, notifyTopicArn }) {
   const kms = new KMSClient({});
@@ -29,22 +28,34 @@ export function awsPorts({ app, alertTopicArn, notifyTopicArn }) {
 
     async readState() {
       const raw = await getParam(`${base}/state`);
-      if (raw === null) return { status: STATUS.watching };
-      const state = JSON.parse(raw); // unreadable state must fail the run, not read as "watching"
-      if (!Object.values(STATUS).includes(state?.status)) throw new Error('sentinel state has an unknown status');
-      return state;
+      if (raw === null) return { status: 'watching' };
+      return JSON.parse(raw); // unreadable state must fail the run, not read as "watching"; core.mjs validates the rest
     },
     async writeState(state) {
-      // Standard parameters hold 4 KB; keep the stored error list short.
-      const trimmed = { ...state, errors: (state.errors ?? []).slice(0, 5).map((s) => s.slice(0, 200)) };
-      await ssm.send(new PutParameterCommand({ Name: `${base}/state`, Value: JSON.stringify(trimmed), Type: 'String', Overwrite: true }));
+      // One writer (the function runs one at a time). Parameter Store keeps every earlier version as history.
+      await ssm.send(new PutParameterCommand({ Name: `${base}/state`, Value: JSON.stringify(state), Type: 'String', Tier: 'Intelligent-Tiering', Overwrite: true }));
     },
     // Anything but the exact word "armed" counts as disarmed, including a missing setting.
     readArmed: async () => (await getParam(`${base}/armed`)) ?? 'missing',
     readAllClear: async () => (await getParam(`${base}/all-clear`))?.trim() ?? null,
 
-    disableKey: (arn) => kms.send(new DisableKeyCommand({ KeyId: arn })),
-    scheduleKeyDeletion: (arn, days) => kms.send(new ScheduleKeyDeletionCommand({ KeyId: arn, PendingWindowInDays: days })),
+    async keyStatus(arn) {
+      const m = (await kms.send(new DescribeKeyCommand({ KeyId: arn }))).KeyMetadata;
+      return { state: m?.KeyState ?? 'unknown', pendingDeletion: m?.KeyState === 'PendingDeletion', deletionDate: m?.DeletionDate ? new Date(m.DeletionDate).toISOString() : null };
+    },
+    async disableKey(arn) {
+      try { await kms.send(new DisableKeyCommand({ KeyId: arn })); }
+      catch (e) {
+        // A key already pending deletion cannot be disabled again; it is at least as unusable.
+        if (e?.name !== 'KMSInvalidStateException') throw e;
+        const s = await this.keyStatus(arn);
+        if (s.state !== 'Disabled' && !s.pendingDeletion) throw e;
+      }
+    },
+    async scheduleKeyDeletion(arn, days) {
+      const r = await kms.send(new ScheduleKeyDeletionCommand({ KeyId: arn, PendingWindowInDays: days }));
+      return r.DeletionDate ? new Date(r.DeletionDate).toISOString() : null;
+    },
     async deactivateAccessKeys(userName) {
       const r = await iam.send(new ListAccessKeysCommand({ UserName: userName }));
       for (const k of r.AccessKeyMetadata ?? []) {

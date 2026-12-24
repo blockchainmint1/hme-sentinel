@@ -2,7 +2,7 @@
 
 One function, started only by tripwire rules and a one-minute tick, in the account that holds the keys.
 
-**Status:** offline tests only. Not yet run against AWS, not yet reviewed. The install script and template have been linted, not executed.
+**Status:** offline tests only. Not yet run against AWS. An independent review held the first version and this version answers it; this version has not itself been reviewed. The install script has been run against a stand-in for the AWS CLI, not against AWS.
 
 ## What it does
 
@@ -10,9 +10,15 @@ One function, started only by tripwire rules and a one-minute tick, in the accou
 
 **Tier two, destroy.** Each minute it checks the deadline. If the all-clear setting holds the exact cutoff id, it stands down and leaves the keys disabled. Otherwise, at the deadline, it schedules deletion of the keys marked for destruction and publishes a notice for the application.
 
-A second tripwire inside the window changes nothing. After a stand-down or a destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded.
+**Nothing is done once and forgotten.** Every step of an incident is recorded as work owed. Each tick retries what is unfinished, without moving the deadline, and the function fails its run while anything is owed, which holds the function-error alarm in alarm.
 
-It has no permission to enable a key, cancel a deletion, clear a pause, write the all-clear or the armed setting, decrypt, or sign.
+**Deletion is one-way in the record too.** The set of keys that may be deleted is fixed when the incident starts. That deletion has begun is recorded before the first request is made, each key's actual deletion date is read back from KMS, and from that point the incident can never read as stood down. An all-clear that arrives after that stops any request not yet made, and is answered with an alert listing every key and its date.
+
+**It halts when it is unsure.** A stored record it cannot read or that fails its checks, or a configuration that changed during an incident, stops everything destructive. Keys are still disabled; nothing is deleted until an administrator steps in.
+
+After a stand-down or a finished destroy, a new tripwire cuts again with a new id, so keys restored without resetting the state are still guarded. The same event delivered twice is not a new incident.
+
+It has no permission to enable a key, cancel a deletion, write the all-clear or the armed setting, decrypt, or sign. Two of its permissions are not one-way in IAM and are used one way only by the code: it may write its own state setting and the pause setting, and IAM's access-key permission cannot be limited to deactivating.
 
 ## Tripwires
 
@@ -26,7 +32,7 @@ It has no permission to enable a key, cancel a deletion, clear a pause, write th
 | Alarm | A named CloudWatch alarm enters ALARM |
 | Manual | An administrator invokes the function with `{"sentinel":"sever","reason":"..."}` |
 
-Writes to the `armed` and `all-clear` settings are reported by alert and never cut. Events of any other shape are ignored. Automatic tripwires cut only while the armed setting is exactly `armed`; otherwise they alert and do nothing. A manual sever always cuts.
+Writes to the `armed` and `all-clear` settings are reported by alert and never cut. A CloudTrail record missing its service, operation, event id or caller, and events of any other shape, are ignored. The cutoff recognises its own actions by its exact role in the keys' account. Automatic tripwires cut only while the armed setting is exactly `armed`; otherwise they alert and do nothing. A manual sever always cuts.
 
 ## Settings
 
@@ -47,12 +53,14 @@ cd cutoff && npm test
 ```
 
 ```bash
-./install/install.sh <app> <parameters.json>
+./install/install.sh <app> <parameters.json> <account-id>
 ```
 
-The script builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code and checks the installed hash. It does not arm.
+The script stops unless it can positively confirm each of these: you are in the account you named; the parameter file is for this app, its keys are in this account and region, and the keys to delete are among the keys to disable; the cutoff is disarmed; no incident is open. It then builds the bundle, refuses to continue unless it matches `install/CODE-SHA256`, deploys the stack, uploads the code, checks the installed hash and confirms there is no function URL. It does not arm. A read that fails for any reason other than "does not exist" stops it.
 
 The role's permissions are granted in IAM. A key whose policy does not delegate to IAM must also name the role for `kms:DisableKey` and, for keys to destroy, `kms:ScheduleKeyDeletion`.
+
+Before arming, check that every alarm named as a tripwire is in `OK`: an alarm already in `ALARM` will not fire again, so it would not cut.
 
 Arm, after a drill:
 
@@ -77,3 +85,9 @@ The keys stay disabled. Restoring is deliberate and by hand: disarm, investigate
 - Updating or reinstalling the cutoff trips its own tamper wires. The install script refuses to run while armed; expect a few DISARMED alerts during an install.
 - Between stack creation and code upload the function is a placeholder that fails; the script closes that gap in seconds, and nothing is armed during it.
 - The foreign-key-use rule depends on EventBridge delivering read-only KMS management events. This is to be proven in the first drill.
+- The foreign-key-use rule compares the caller's full ARN. That is right for an IAM user. A caller that is an assumed role shows a session ARN that differs from the role's ARN, so the rule must be reworked and tested before the allowed caller is a role.
+- Permission to invoke the function is permission to start a deletion countdown, armed or not. Grant it to nobody but the administrator.
+- Disarming stops new automatic cuts only. It does not stop an open incident's countdown or a manual sever.
+- The record lives in one Parameter Store setting with one writer. Parameter Store keeps earlier versions as history, but there is no conditional write. The function's role holds the deletion permission itself, so the countdown in the code does not bind anyone who takes over that role.
+- The tamper rules were written from documentation, not from captured events, and the function they call may be the thing tampered with. They are a second line, not a guarantee.
+- An event that fails every retry is sent to the alert topic. Missed ticks are not separately detected.

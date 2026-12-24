@@ -94,6 +94,10 @@ Resources:
                 Effect: Allow
                 Action: kms:DisableKey
                 Resource: !Ref KeyArns
+              - Sid: ReadStateOfListedKeys
+                Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Ref KeyArns
               - !If
                 - HasDestroy
                 - Sid: ScheduleDeletionOfDestroyKeys
@@ -153,6 +157,8 @@ Resources:
       Timeout: 60
       MemorySize: 256
       ReservedConcurrentExecutions: 1
+      # An event that fails every retry is sent to the alert topic, not dropped.
+      DeadLetterConfig: { TargetArn: !Ref AlertTopicArn }
       LoggingConfig: { LogGroup: !Ref LogGroup }
       Environment:
         Variables:
@@ -236,7 +242,9 @@ Resources:
         detail:
           eventSource: [ssm.amazonaws.com]
           eventName: [PutParameter, DeleteParameter, DeleteParameters]
-          requestParameters: { name: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
+          $or:
+            - requestParameters: { name: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
+            - requestParameters: { names: [{ prefix: !Sub '/sentinel/${AppName}/' }] }
       Targets:
         - { Id: cutoff, Arn: !GetAtt Function.Arn }
 
@@ -351,7 +359,7 @@ Resources:
   FunctionErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: The cutoff function failed. A tripwire or a tick did not complete.
+      AlarmDescription: The cutoff function failed, or an incident has unfinished work. Every tick retries; this stays in alarm until nothing is owed.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{ Name: FunctionName, Value: !Ref Function }]

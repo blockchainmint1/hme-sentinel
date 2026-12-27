@@ -203,5 +203,52 @@ with tempfile.TemporaryDirectory() as tmp:
     check("validate-record: a resource from another run stops", record_file(CREATED[:-1] + ["TOPIC=arn:aws:sns:us-east-1:111122223333:sentinel-drill-1797000000"], "--phase", "created").returncode == 1, r)
     check("validate-record: a resource in another account stops", record_file(CREATED[:4] + [KEY.replace("111122223333", "999922223333").join(["KEY=", ""])] + CREATED[5:], "--phase", "created").returncode == 1, r)
 
+# Absent evidence must not pass as agreement (alarm fields and the two resources the alarms point at).
+for field in ("TreatMissingData", "Dimensions", "Namespace", "AlarmActions"):
+    r = spoiled(lambda by, field=field: by["UnfinishedWorkAlarm"].pop(field))
+    check(f"metrics: an alarm returned without {field} stops as incomplete", r.returncode == 1 and "INCOMPLETE" in r.stderr and "all four" not in r.stdout, r)
+for logical in ("Function", "DeliveryFailures"):
+    without = {"StackResources": [x for x in res["StackResources"] if x["LogicalResourceId"] != logical]}
+    r, _ = run({**base, "cloudformation describe-stack-resources": without, "cloudwatch get-metric-data": healthy}, "metrics", "demo", STACK, TOPIC)
+    check(f"metrics: a stack listing without {logical} stops as incomplete", r.returncode == 1 and "INCOMPLETE" in r.stderr and "all four" not in r.stdout, r)
+
+# Coverage of a whole interval: every expected minute, in both metrics.
+stamp = lambda back: (now - timedelta(minutes=back)).strftime("%Y-%m-%dT%H:%MZ")
+def cover(ticks, work, *extra, start=30, tick_values=None):
+    data = metric_data(ticks, work)
+    if tick_values: data["MetricDataResults"][0]["Values"] = tick_values
+    return run({"cloudwatch get-metric-data": data}, "coverage", "demo", "--from", stamp(start), *extra)[0]
+full = list(range(30, 2, -1))  # minutes 30 to 3 back: the 28 minutes of an interval ending two minutes ago
+r = cover(full, [(b, 0.0) for b in full])
+check("coverage: a fully healthy 28-minute run passes, every minute listed", r.returncode == 0 and "all 28 expected minutes" in r.stdout and r.stdout.count("TickCompleted=1.0  UnfinishedWork=0.0") == 28, r)
+gap = [b for b in full if b != 17]
+r = cover(gap, [(b, 0.0) for b in gap])
+check("coverage: one middle minute missing from both metrics is named and stops", r.returncode == 1 and "NOT COVERED" in r.stderr and f"TickCompleted missing: {(now - timedelta(minutes=17)):%H:%M}Z" in r.stdout and f"UnfinishedWork missing: {(now - timedelta(minutes=17)):%H:%M}Z" in r.stdout, r)
+r = run({**base, "cloudwatch get-metric-data": metric_data([10, 9, 8, 6, 5, 4, 3, 2, 1], [(b, 0.0) for b in (10, 9, 8, 6, 5, 4, 3, 2, 1)])}, "metrics", "demo", STACK, TOPIC)[0]
+check("metrics: a minute missing from both series earlier in its window still passes, and its last line claims recent health only", r.returncode == 0 and "recent health only" in r.stdout, r)
+r = cover(full, [(b, 2.0 if b == 25 else 0.0) for b in full])
+check("coverage: an early minute with unfinished work is named and stops", r.returncode == 1 and f"UnfinishedWork aboveZero: {(now - timedelta(minutes=25)):%H:%M}Z=2.0" in r.stdout, r)
+r = cover(full + [12], [(b, 0.0) for b in full])
+check("coverage: a repeated sample is named and stops", r.returncode == 1 and f"TickCompleted duplicate: {(now - timedelta(minutes=12)):%H:%M}Z" in r.stdout, r)
+r = cover(full, [(b, 0.0) for b in full], tick_values=[2.0 if b == 9 else 1.0 for b in full])
+check("coverage: two ticks in one minute are named as abnormal and stop", r.returncode == 1 and "TickCompleted abnormal:" in r.stdout and "=2.0" in r.stdout, r)
+r = cover(full + [40], [(b, 0.0) for b in full])
+check("coverage: a sample outside the interval is named and stops", r.returncode == 1 and "TickCompleted outside: 2" in r.stdout, r)
+r = cover(full, [(b, 0.0) for b in full], "--to", stamp(1))
+check("coverage: an interval ending inside the unsettled minutes is PENDING, and nothing is judged", r.returncode == 1 and "PENDING" in r.stderr and "coverage:" not in r.stdout and "NOT COVERED" not in r.stderr, r)
+r = cover(list(range(30, 10, -1)), [(b, 0.0) for b in range(30, 10, -1)], "--to", stamp(10))
+check("coverage: a stated end is honoured (20 minutes)", r.returncode == 0 and "all 20 expected minutes" in r.stdout, r)
+r = run({"cloudwatch get-metric-data": metric_data(full, [(b, 0.0) for b in full])}, "coverage", "demo", "--from", "12:10")[0]
+check("coverage: a start that is not a full UTC minute stamp stops", r.returncode == 1 and "UTC minute" in r.stderr, r)
+r = run({"cloudwatch get-metric-data": metric_data(full, [(b, 0.0) for b in full], "PartialData")}, "coverage", "demo", "--from", stamp(30))[0]
+check("coverage: partial data stops", r.returncode == 1 and "not Complete" in r.stderr, r)
+with tempfile.TemporaryDirectory() as tmp:
+    out = os.path.join(tmp, "coverage.json")
+    r = cover(gap, [(b, 0.0) for b in gap], "--export", out)
+    saved = json.load(open(out))
+    check("coverage: the export holds the reconciliation and the raw answer, also when it fails", r.returncode == 1 and saved["report"]["complete"] is False and len(saved["report"]["ticks"]["missing"]) == 1 and "MetricDataResults" in saved["answer"], r)
+    r = cover(full, [(b, 0.0) for b in full], "--export", out)
+    check("coverage: an export never overwrites an earlier one", r.returncode != 0 and json.load(open(out)) == saved, r)
+
 print(f"{total[0] - len(failures)} passed, {len(failures)} failed")
 sys.exit(1 if failures else 0)

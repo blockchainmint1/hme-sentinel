@@ -8,6 +8,16 @@ Prove the cutoff end to end on a throwaway key, in a test account, before it goe
 
 **Stop rule:** if any step errors, prints `STOP`, or any expected result does not appear in the time given, stop. Do not go on to the next test, and do not run an uncertain step again. Go to *Clean up*, and record what you saw. Check the result of every command, including each one on a line that holds several.
 
+Three results are expected along the way and are not a reason to stop. Each is a read that changes nothing:
+
+| Where | Result | What it means | What to do |
+|---|---|---|---|
+| Test 0, `metrics` | `NOT FRESH` | The newest samples are not shown yet. Neither healthy nor failed | Wait two minutes, run the same check once more. Still `NOT FRESH`: stop |
+| Test 2, reading the all-clear before writing it | `ParameterNotFound` | The setting does not exist yet, which is what the test needs | Continue. Any other error on that read, such as a denied or failed call: stop |
+| Final check, `coverage` | `PENDING` | The interval's last minutes are not settled yet. Nothing was judged | Wait two minutes and run it again |
+
+Nothing else is repeated. A command that changes something is never run a second time when its result is unclear.
+
 **A missing identifier never means "nothing was created".** A create request can succeed without its answer arriving. If an identifier you expected is not in the record, do not create again and do not delete by a guessed name: stop and reconcile from the install log, the stack's events and CloudTrail.
 
 Run in a fresh CloudShell session as an administrator, alone, with no other person or process writing in the account, in an account that holds nothing real. Every name the drill creates carries this run's number. Clean-up removes only what this run recorded creating, and leaves the evidence in place.
@@ -191,7 +201,17 @@ The check requires complete data, both metrics in the same minutes, three consec
 
 The missed-tick alarm may show one alarm and one recovery from the minutes before the code was installed, or it may not. Either is fine. Do not force an alarm.
 
-`NOT FRESH` means the recent minutes are silent or not yet shown: it is not a healthy result. Wait two minutes and run the check once more; if it is still not fresh, stop. Any other `STOP` here means the outside watch is not proven: a missing, partial or stale series, a gap, or an alarm that is not `OK` or not watching what it should. Do not go on to any sever.
+`NOT FRESH` means the recent minutes are silent or not yet shown: it is pending, not a healthy result and not a failed test. Wait two minutes and run the check once more; if it is still not fresh, stop. Any other `STOP` here means the outside watch is not proven: a missing, partial or stale series, a gap, or an alarm that is not `OK` or not watching what it should. Do not go on to any sever.
+
+This check shows recent health only: three fresh healthy minutes. It does not show that every minute of the drill was watched. That is what the final check is for.
+
+Once Test 0 has passed, fix the start of the test interval. Installation ends here and the tests begin:
+
+```bash
+[ ! -e ~/sentinel-$APP.from ] && date -u +%Y-%m-%dT%H:%MZ > ~/sentinel-$APP.from; cat ~/sentinel-$APP.from
+```
+
+Expected: one UTC minute, such as `2026-01-31T12:10Z`. It is written once and never replaced.
 
 ## Test 1: a tripwire is detected and, disarmed, only alerts
 
@@ -319,17 +339,30 @@ python3 drill/drill.py record "$TABLE" --status watching --reset-of "$ID3" --rev
 
 Expected: the record `watching` at exactly the next revision, a clean reset of this incident with nothing resolved or waived, its history intact; a "closed by reset" email; and the key unchanged, still `PendingDeletion` on the same date. Do not cancel the deletion or change the key.
 
-## Test 0 again
+## Final check: every minute of the test interval
+
+Wait three minutes after Test 4, then reconcile the whole interval, from the minute fixed after Test 0 to two minutes ago:
+
+```bash
+date -u +%Y-%m-%dT%H:%MZ; python3 drill/drill.py coverage "$APP" --from "$(cat ~/sentinel-$APP.from)" --export ~/sentinel-$APP.coverage.json
+```
+
+Expected: one line for every minute of the interval, each `TickCompleted=1.0  UnfinishedWork=0.0`; the interval's two ends and its count of expected minutes; eight lines, each ending `none` (missing, duplicate, outside and abnormal for the ticks; missing, duplicate, outside and above zero for unfinished work); and `coverage: all N expected minutes present once in both metrics`.
+
+- `PENDING`: nothing was judged. Wait two minutes and run it again.
+- `NOT COVERED`: the minutes at fault are listed. Do not run it again for a better answer. Record the list as the result: an unbroken watch over the drill is then **not shown**. The export is written either way and is never overwritten.
+
+Then the alarms, as in Test 0:
 
 ```bash
 python3 drill/drill.py metrics "$APP" "$STACK_ID" "$TOPIC"
 ```
 
-Expected: ticks every minute throughout, with `UnfinishedWork=0.0`, and all four alarms `OK`. If unfinished work showed above zero at any minute, record which.
+Expected: all four alarms `OK`. This second command covers only the last ten minutes; the claim about the whole interval rests on `coverage` alone.
 
 ## Record
 
-For each test: the incident id, the times, every email received (subject and time), every block's output, and anything unexpected. Automatic cut while armed: **untested**. Stale-write refusal: **not exercised**, by design; the drill has one writer.
+The two times that bound the run: the installation's start (`RUN`, as a time) and the test interval's start (`~/sentinel-$APP.from`), with the interval's end as `coverage` printed it. The coverage export, `~/sentinel-$APP.coverage.json`, whatever it says. For each test: the incident id, the times, every email received (subject and time), every block's output, and anything unexpected. Automatic cut while armed: **untested**. Stale-write refusal: **not exercised**, by design; the drill has one writer.
 
 ## Clean up
 

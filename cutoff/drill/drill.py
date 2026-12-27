@@ -169,25 +169,12 @@ def cmd_resources(a):
 def cmd_metrics(a):
     end = datetime.now(timezone.utc).replace(second=0, microsecond=0)  # the minute in progress is left out
     start = end - timedelta(minutes=10)
-    dims = [{"Name": "App", "Value": a.app}]
-    query = [
-        {"Id": "ticks", "MetricStat": {"Metric": {"Namespace": "HMESentinel", "MetricName": "TickCompleted", "Dimensions": dims}, "Period": 60, "Stat": "Sum"}},
-        {"Id": "work", "MetricStat": {"Metric": {"Namespace": "HMESentinel", "MetricName": "UnfinishedWork", "Dimensions": dims}, "Period": 60, "Stat": "Maximum"}},
-    ]
-    got = aws("cloudwatch", "get-metric-data", "--metric-data-queries", json.dumps(query),
-              "--start-time", start.strftime("%Y-%m-%dT%H:%M:%SZ"), "--end-time", end.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    if got.get("NextToken"):
-        stop("the metric data did not fit one answer")
+    lists, _ = metric_series(a.app, start, end)
     series = {}
-    for r in got.get("MetricDataResults", []):
-        if r.get("StatusCode") != "Complete":
-            stop(f"metric series {r.get('Id')} is {r.get('StatusCode')}, not Complete")
-        times, values = r.get("Timestamps", []), r.get("Values", [])
-        if len(times) != len(values) or len(set(map(str, times))) != len(times) or r.get("Id") in series:
-            stop(f"metric series {r.get('Id')} is malformed or repeated")
-        series[r["Id"]] = {instant(t): v for t, v in zip(times, values)}
-    if set(series) != {"ticks", "work"}:
-        stop("one of the two metric series was not returned")
+    for name, pairs in lists.items():
+        if len({t for t, _ in pairs}) != len(pairs):
+            stop(f"metric series {name} is malformed or repeated")
+        series[name] = dict(pairs)
     ticks, work = series["ticks"], series["work"]
     for t in sorted(set(ticks) | set(work)):
         print(f"{t:%H:%M}Z  TickCompleted={ticks.get(t, 'MISSING')}  UnfinishedWork={work.get(t, 'MISSING')}")
@@ -209,12 +196,16 @@ def cmd_metrics(a):
     print(f"latest sample {recent[-1]:%H:%M}Z; window ended {end:%H:%M}Z; allowance {FRESH_MINUTES} minutes")
     if age > FRESH_MINUTES:
         stop(f"NOT FRESH: the latest sample is {age} minutes before the window's end. The earlier minutes look healthy, but the recent ones are silent or still pending. This is not a healthy result; wait two minutes and run the check again")
-    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive and fresh")
+    print(f"metrics: {len(good)} healthy minute(s), the last three consecutive and fresh. This shows recent health only; `coverage` accounts for a whole interval")
 
     found = aws("cloudformation", "describe-stack-resources", "--stack-name", a.stack_id)["StackResources"]
     function, queue = f"hme-sentinel-{a.app}-cutoff", f"hme-sentinel-{a.app}-cutoff-undelivered"
     by_logical = {r["LogicalResourceId"]: r.get("PhysicalResourceId") for r in found}
-    if by_logical.get("Function", function) != function or str(by_logical.get("DeliveryFailures", queue)).rsplit("/", 1)[-1] != queue:
+    # Absent evidence is not agreement: both resources must be listed, by these names.
+    for logical in ("Function", "DeliveryFailures"):
+        if not by_logical.get(logical):
+            stop(f"INCOMPLETE: the stack listing has no {logical}; the alarms' targets cannot be confirmed")
+    if by_logical["Function"] != function or str(by_logical["DeliveryFailures"]).rsplit("/", 1)[-1] != queue:
         stop("the stack's function or queue is not the one this app's alarms should watch")
     # Each alarm, by its place in the template: what it must watch, on which resource, and how it treats silence.
     expected = {
@@ -231,11 +222,14 @@ def cmd_metrics(a):
         stop("not every alarm of the stack could be read")
     for logical, (namespace, metric, dimensions, missing) in expected.items():
         x = alarms[in_stack[logical]]
+        for field in ("Namespace", "MetricName", "Dimensions", "TreatMissingData", "StateValue", "ActionsEnabled", "AlarmActions"):
+            if field not in x:
+                stop(f"INCOMPLETE: alarm {logical} came back without {field}; nothing is assumed for a field that was not returned")
         d = {i["Name"]: i["Value"] for i in x.get("Dimensions", [])}
         print(f"alarm {logical} ({x['AlarmName']}): {x['StateValue']} since {x.get('StateUpdatedTimestamp')}, {x.get('Namespace')}/{x.get('MetricName')} {d}, missing data: {x.get('TreatMissingData')}")
         if (x.get("Namespace"), x.get("MetricName"), d) != (namespace, metric, dimensions):
             stop(f"alarm {logical} does not watch {namespace}/{metric} {dimensions}")
-        if "TreatMissingData" in x and x["TreatMissingData"] != missing:
+        if x["TreatMissingData"] != missing:
             stop(f"alarm {logical} treats missing data as {x['TreatMissingData']}, not {missing}")
         if x["StateValue"] != "OK":
             stop(f"alarm {logical} is {x['StateValue']}, not OK")
@@ -244,7 +238,90 @@ def cmd_metrics(a):
         history = aws("cloudwatch", "describe-alarm-history", "--alarm-name", x["AlarmName"], "--history-item-type", "StateUpdate", "--max-items", "10").get("AlarmHistoryItems", [])
         for h in history:
             print(f"    {h.get('Timestamp')}  {h.get('HistorySummary')}")
-    print("alarms: all four OK, enabled, each watching its own metric and resource, each notifying the drill topic")
+    print("alarms: all four OK and enabled; for each, the namespace, metric, dimensions, missing-data rule and actions were returned and compared")
+
+
+def metric_series(app, start, end):
+    """Both metrics, minute by minute, for [start, end). Stops on anything but two complete, well-formed series."""
+    dims = [{"Name": "App", "Value": app}]
+    query = [
+        {"Id": "ticks", "MetricStat": {"Metric": {"Namespace": "HMESentinel", "MetricName": "TickCompleted", "Dimensions": dims}, "Period": 60, "Stat": "Sum"}},
+        {"Id": "work", "MetricStat": {"Metric": {"Namespace": "HMESentinel", "MetricName": "UnfinishedWork", "Dimensions": dims}, "Period": 60, "Stat": "Maximum"}},
+    ]
+    got = aws("cloudwatch", "get-metric-data", "--metric-data-queries", json.dumps(query),
+              "--start-time", start.strftime("%Y-%m-%dT%H:%M:%SZ"), "--end-time", end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if got.get("NextToken"):
+        stop("the metric data did not fit one answer")
+    series = {}
+    for r in got.get("MetricDataResults", []):
+        if r.get("StatusCode") != "Complete":
+            stop(f"metric series {r.get('Id')} is {r.get('StatusCode')}, not Complete")
+        times, values = r.get("Timestamps", []), r.get("Values", [])
+        if len(times) != len(values) or r.get("Id") in series:
+            stop(f"metric series {r.get('Id')} is malformed or repeated")
+        series[r["Id"]] = [(instant(t), v) for t, v in zip(times, values)]
+    if set(series) != {"ticks", "work"}:
+        stop("one of the two metric series was not returned")
+    return series, got
+
+
+COVER_MAX_MINUTES = 180
+
+
+def cmd_coverage(a):
+    """Every minute of a stated interval, reconciled against both metrics. Unlike `metrics`, which
+    shows only that the last few minutes are healthy, this accounts for each expected minute."""
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\dZ"
+    for name, value in (("--from", a.start), ("--to", a.end)):
+        if value is not None and not re.fullmatch(stamp, value):
+            stop(f"{name} must be a UTC minute like 2026-01-31T12:10Z")
+    parse = lambda v: datetime.strptime(v, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = parse(a.start)
+    # The interval ends before the minutes CloudWatch may not have shown yet.
+    latest = now - timedelta(minutes=FRESH_MINUTES)
+    end = parse(a.end) if a.end else latest
+    if end > latest:
+        stop(f"PENDING: the interval ends at {end:%H:%M}Z but samples are only settled up to {latest:%H:%M}Z. Nothing was judged; wait and run it again")
+    minutes = int((end - start).total_seconds() // 60)
+    if minutes < 1:
+        stop("the interval is empty")
+    if minutes > COVER_MAX_MINUTES:
+        stop(f"the interval is {minutes} minutes; at most {COVER_MAX_MINUTES} are reconciled in one run")
+    series, raw = metric_series(a.app, start, end)
+    expected = [start + timedelta(minutes=i) for i in range(minutes)]
+    report = {"app": a.app, "from": a.start, "to": end.strftime("%Y-%m-%dT%H:%MZ"), "expectedMinutes": minutes}
+    table = {}
+    for name in ("ticks", "work"):
+        seen = {}
+        for t, v in series[name]:
+            seen.setdefault(t, []).append(v)
+        table[name] = seen
+        report[name] = {
+            "missing": [f"{t:%H:%M}Z" for t in expected if t not in seen],
+            "duplicate": sorted(f"{t:%H:%M}Z" for t, vs in seen.items() if len(vs) > 1),
+            "outside": sorted(f"{t:%Y-%m-%dT%H:%MZ}" for t in seen if t < start or t >= end),
+        }
+    report["ticks"]["abnormal"] = [f"{t:%H:%M}Z={v}" for t in expected for v in table["ticks"].get(t, []) if v != 1]
+    report["work"]["aboveZero"] = [f"{t:%H:%M}Z={v}" for t in expected for v in table["work"].get(t, []) if v != 0]
+    show = lambda vs: "MISSING" if not vs else ",".join(str(v) for v in vs)
+    for t in expected:
+        print(f"{t:%H:%M}Z  TickCompleted={show(table['ticks'].get(t))}  UnfinishedWork={show(table['work'].get(t))}")
+    print(f"interval {a.start} to {report['to']} (end not included): {minutes} expected minute(s)")
+    problems = 0
+    for name, label, keys in (("ticks", "TickCompleted", ("missing", "duplicate", "outside", "abnormal")), ("work", "UnfinishedWork", ("missing", "duplicate", "outside", "aboveZero"))):
+        for key in keys:
+            found = report[name][key]
+            problems += len(found)
+            print(f"  {label} {key}: {', '.join(found) if found else 'none'}")
+    report["complete"] = problems == 0
+    if a.export:
+        with open(a.export, "x") as out:
+            json.dump({"report": report, "answer": raw}, out, indent=1, default=str)
+        print(f"exported to {a.export}")
+    if problems:
+        stop(f"NOT COVERED: {problems} minute(s) or sample(s) listed above are missing, repeated, outside the interval or not the healthy value")
+    print(f"coverage: all {minutes} expected minutes present once in both metrics, one tick each, unfinished work zero throughout")
 
 
 def check_history(table, rev, body):
@@ -384,6 +461,7 @@ def main():
     s = sub.add_parser("validate-record"); s.add_argument("file"); s.add_argument("--phase"); s.add_argument("--export", action="store_true"); s.set_defaults(run=cmd_validate_record)
     s = sub.add_parser("resources"); s.add_argument("stack_id"); s.set_defaults(run=cmd_resources)
     s = sub.add_parser("metrics"); s.add_argument("app"); s.add_argument("stack_id"); s.add_argument("topic_arn"); s.set_defaults(run=cmd_metrics)
+    s = sub.add_parser("coverage"); s.add_argument("app"); s.add_argument("--from", dest="start", required=True); s.add_argument("--to", dest="end"); s.add_argument("--export"); s.set_defaults(run=cmd_coverage)
     s = sub.add_parser("record"); s.add_argument("table"); s.add_argument("--status"); s.add_argument("--id"); s.add_argument("--late-clear", action="store_true"); s.add_argument("--rev", type=int); s.add_argument("--reset-of"); s.set_defaults(run=cmd_record)
     s = sub.add_parser("reconciled"); s.add_argument("table"); s.add_argument("key_arn"); s.add_argument("id"); s.set_defaults(run=cmd_reconciled)
     s = sub.add_parser("wait-record"); s.add_argument("table"); s.add_argument("--status", required=True); s.add_argument("--id", required=True); s.add_argument("--timeout", type=int, default=240); s.set_defaults(run=cmd_wait_record)
